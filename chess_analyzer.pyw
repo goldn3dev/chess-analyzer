@@ -24,9 +24,11 @@ import chess.pgn
 import chess.svg
 import webview
 
-VERSION = "1.0.1"  # raise this, then run release.ps1 to publish an update
+VERSION = "1.0.2"  # raise this, then run release.ps1 to publish an update
 REPO = "goldn3dev/chess-analyzer"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
+# chess.com's official read-only API; it needs no password.
+CHESSCOM = "https://api.chess.com/pub/player/"
 THINK_SECONDS = 1.0
 REVIEW_SECONDS = 0.4  # per position, so an 80-ply game takes about half a minute
 BOT_SECONDS = 0.1
@@ -134,6 +136,32 @@ def load_pack(folder, name):
             pack["ratings"][rating] = found
     pack["board"] = image("board")
     return pack
+
+
+def recent_games(username, fetch=download, limit=30):
+    """The player's latest standard games from chess.com, newest first."""
+    name = username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,50}", name):
+        raise ValueError("That isn't a valid chess.com username.")
+    months = json.loads(fetch(f"{CHESSCOM}{name}/games/archives", 15))["archives"]
+    games = []
+    for month in reversed(months[-6:]):
+        if not month.startswith(CHESSCOM):
+            continue
+        for game in reversed(json.loads(fetch(month, 20))["games"]):
+            if game.get("rules") != "chess" or not game.get("pgn"):
+                continue
+            color = "white" if game["white"]["username"].lower() == name else "black"
+            me, them = game[color], game["black" if color == "white" else "white"]
+            games.append({
+                "color": color, "opponent": them["username"], "opponentRating": them.get("rating"),
+                "rating": me.get("rating"), "kind": game.get("time_class", ""),
+                "time": game.get("end_time", 0), "pgn": game["pgn"],
+                "outcome": "Won" if me["result"] == "win" else
+                           "Lost" if them["result"] == "win" else "Draw"})
+            if len(games) == limit:
+                return games
+    return games
 
 
 def read_clipboard():
@@ -566,6 +594,19 @@ class Api:
         return {"pieces": pieces, "ratings": RATINGS, "strengths": list(STRENGTHS), "version": VERSION,
                 "packs": list_packs(app_folder() / "packs"), "settings": settings}
 
+    def games(self, username):
+        try:
+            found = recent_games(username)
+        except ValueError as error:
+            return {"games": [], "error": str(error)}
+        except KeyError:
+            return {"games": [], "error": "chess.com sent something unexpected."}
+        except OSError as error:
+            reason = {404: "No chess.com player has that username.",
+                      429: "chess.com is busy. Try again in a minute."}.get(getattr(error, "code", 0))
+            return {"games": [], "error": reason or "Couldn't reach chess.com. Check your internet."}
+        return {"games": found, "error": None if found else "No recent games found."}
+
     def paste(self):
         return read_clipboard()
 
@@ -573,10 +614,10 @@ class Api:
     def pack(self, name):
         return load_pack(app_folder() / "packs", name)
 
-    def save_settings(self, board, pack):
+    def save_settings(self, board, pack, username=""):
         try:
             (app_folder() / "settings.json").write_text(
-                json.dumps({"board": board, "pack": pack}), encoding="utf-8")
+                json.dumps({"board": board, "pack": pack, "username": username}), encoding="utf-8")
         except OSError:
             pass  # read-only folder: the choice just lasts for this session
 
@@ -843,6 +884,12 @@ def check_page(api):
     js("pack = {pieces: {P: 'data:image/png;base64,'}, ratings: {Best: 'data:image/png;base64,'}, board: null};"
        "drawBoard(); drawReport()")
     assert js("!!document.querySelector('#board .piece image') && !!document.querySelector('#report img')")
+    js("showGames([{color: 'black', opponent: '<b>x</b>', opponentRating: 900, rating: 1234, kind: 'rapid',"
+       " time: 0, outcome: 'Won', pgn: '1. f3 e5 2. g4 Qh4# 0-1'}])")
+    assert js("$('games').textContent.includes('<b>x</b>')")  # shown as text, not run as HTML
+    js("$('games').firstElementChild.click()")
+    wait("!!state.review && state.review.moves.length === 4")
+    assert js("flipped && $('elo').value === '1234' && $('reviewTab').classList.contains('active')")
     js("$('dark').click()")
     wait("document.body.classList.contains('light')")
     assert js("errors.join('; ')") == "", js("errors.join('; ')")
@@ -894,6 +941,34 @@ def check(engine):
         assert list(loaded["pieces"]) == ["N"] and list(loaded["ratings"]) == ["Brilliant"]
         assert loaded["pieces"]["N"].startswith("data:image/svg+xml;base64,") and not loaded["board"]
         assert load_pack(packs, "..") == {"pieces": {}, "ratings": {}, "board": None}
+
+    def player(name, result):
+        return {"username": name, "rating": 900, "result": result}
+
+    def game(white, black, rules="chess", pgn="1. e4 *", end=1):
+        return {"rules": rules, "pgn": pgn, "white": white, "black": black, "end_time": end}
+
+    pages = {
+        CHESSCOM + "me_1/games/archives": {"archives": [
+            "https://elsewhere.example/x", CHESSCOM + "me_1/games/2026/11", CHESSCOM + "me_1/games/2026/12"]},
+        CHESSCOM + "me_1/games/2026/11": {"games": [
+            game(player("x", "agreed"), player("me_1", "agreed"), end=1)]},
+        CHESSCOM + "me_1/games/2026/12": {"games": [
+            game(player("Me_1", "win"), player("a", "resigned"), end=2),
+            game(player("b", "win"), player("me_1", "checkmated"), end=3),
+            game(player("me_1", "win"), player("c", "resigned"), rules="chess960", end=4)]},
+    }
+    fetch = lambda url, timeout: json.dumps(pages[url]).encode()
+    mine = recent_games(" Me_1 ", fetch)
+    assert [(g["opponent"], g["color"], g["outcome"]) for g in mine] == [
+        ("b", "black", "Lost"), ("a", "white", "Won"), ("x", "black", "Draw")], mine
+    assert len(recent_games("me_1", fetch, limit=1)) == 1
+    for bad in ("", "a/b", "../x", "name?x=1"):
+        try:
+            recent_games(bad, fetch)
+            raise AssertionError(f"accepted username {bad!r}")
+        except ValueError:
+            pass
 
     api = Api(engine)
     api.load_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")

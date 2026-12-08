@@ -66,6 +66,12 @@ input[type=checkbox] { accent-color:var(--green); }
 .tab.active { display:flex; }
 .row { display:flex; gap:8px; align-items:center; }
 .row > button { flex:1; }
+#username { flex:1; min-width:0; user-select:text; }
+#games { display:flex; flex-direction:column; gap:6px; }
+#games button { text-align:left; flex-shrink:0; font-weight:400; border-left:4px solid var(--muted); }
+#games button.Won { border-left-color:var(--green); }
+#games button.Lost { border-left-color:#fa412d; }
+#games small { display:block; color:var(--muted); }
 textarea { flex:1; min-width:0; height:38px; resize:none; font-size:12px; user-select:text; flex-shrink:0; }
 #elo { width:90px; text-align:center; font-weight:700; user-select:text; }
 #elo.bad { outline:2px solid #fa412d; }
@@ -138,6 +144,7 @@ h2 { font-size:14px; border-top:1px solid var(--line); padding-top:12px; }
   <div id="update" role="status" hidden><span id="updateText"></span><button id="updateButton">Update now</button></div>
   <div id="tabs">
     <button class="active" data-tab="reviewTab">Game Review</button>
+    <button data-tab="gamesTab">My Games</button>
     <button data-tab="playTab">Play &amp; Edit</button>
   </div>
 
@@ -151,6 +158,13 @@ h2 { font-size:14px; border-top:1px solid var(--line); padding-top:12px; }
     <progress id="progress" hidden></progress>
     <div id="report"></div>
     <div id="moves"></div>
+  </section>
+
+  <section class="tab" id="gamesTab">
+    <div class="row"><input id="username" placeholder="chess.com username" aria-label="chess.com username"
+      maxlength="50" spellcheck="false"><button id="loadGames" style="flex:0 0 auto">Load games</button></div>
+    <p class="hint" id="gamesStatus">Shows your latest 30 games. No password needed. Click one to review it.</p>
+    <div id="games"></div>
   </section>
 
   <section class="tab" id="playTab">
@@ -371,6 +385,36 @@ function drawExplain() {
     <p class="hint">This is the line the engine expects, not the only way the game could go.</p>`;
 }
 
+function openTab(id) {
+  $("explain").hidden = true;
+  document.querySelector("aside").classList.remove("explaining");
+  for (const tab of $("tabs").children) tab.classList.toggle("active", tab.dataset.tab === id);
+  for (const page of document.querySelectorAll(".tab")) page.classList.toggle("active", page.id === id);
+}
+
+function showGames(games) {
+  $("games").replaceChildren(...games.map(game => {
+    const button = document.createElement("button"), detail = document.createElement("small");
+    button.className = game.outcome;
+    button.textContent = `${game.outcome} vs ${game.opponent} (${game.opponentRating ?? "?"})`;
+    const date = game.time ? new Date(game.time * 1000).toLocaleDateString() : "";
+    detail.textContent = [`as ${game.color}`, game.kind, date].filter(Boolean).join(" · ");
+    button.appendChild(detail);
+    button.onclick = async () => {
+      $("pgn").value = game.pgn;
+      flipped = game.color === "black";
+      openTab("reviewTab");
+      if (game.rating) {  // grade against the rating you had in that game
+        $("elo").value = game.rating;
+        $("elo").classList.remove("bad");
+        await api.set_elo(game.rating);
+      }
+      await review();
+    };
+    return button;
+  }));
+}
+
 function render(next) {
   const previous = state;
   state = window.state = next;
@@ -493,12 +537,19 @@ window.addEventListener("pywebviewready", async () => {
   };
   $("dark").onchange = () => { document.body.classList.toggle("light", !$("dark").checked); windowStyle(); };
   $("overlay").onchange = windowStyle;
-  for (const tab of $("tabs").children) tab.onclick = () => {
-    $("explain").hidden = true;
-    document.querySelector("aside").classList.remove("explaining");
-    for (const other of $("tabs").children) other.classList.toggle("active", other === tab);
-    for (const page of document.querySelectorAll(".tab")) page.classList.toggle("active", page.id === tab.dataset.tab);
+  for (const tab of $("tabs").children) tab.onclick = () => openTab(tab.dataset.tab);
+  const saveSettings = () => api.save_settings($("boardTheme").value, $("packName").value, $("username").value.trim());
+  $("loadGames").onclick = async () => {
+    $("loadGames").disabled = true;
+    $("gamesStatus").textContent = "Loading from chess.com...";
+    const found = await api.games($("username").value);
+    $("loadGames").disabled = false;
+    $("gamesStatus").textContent = found.error || `Your latest ${found.games.length} games. Click one to review it.`;
+    showGames(found.games);
+    if (found.games.length) saveSettings();
   };
+  $("username").onkeydown = e => { if (e.key === "Enter") $("loadGames").click(); };
+  $("username").value = assets.settings.username || "";
   document.onkeydown = e => {
     if (e.target.matches("input, textarea, select") || e.ctrlKey || e.altKey || e.metaKey) return;
     const steps = { ArrowLeft: -1, ArrowRight: 1, Home: -9999, End: 9999 };
@@ -528,7 +579,7 @@ window.addEventListener("pywebviewready", async () => {
     pack = await api.pack($("packName").value);
     drawBoard();
     drawReport();
-    api.save_settings($("boardTheme").value, $("packName").value);
+    saveSettings();
   };
   $("openPacks").onclick = () => api.open_packs();
 

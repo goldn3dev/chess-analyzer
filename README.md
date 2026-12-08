@@ -10,6 +10,11 @@ Download `ChessAnalyzer.zip` from the [latest release](https://github.com/goldn3
 unzip it and run `ChessAnalyzer.exe`. Keep the `engine` folder next to it.
 The app checks for a newer release on launch and updates itself when you click **Update now**.
 
+## Your games
+
+Under **My Games**, enter a chess.com username to list the latest games and click one to review it.
+This uses chess.com's public API, so no password is needed.
+
 ## Looks
 
 Pick board colours under **Play & Edit**. To use your own artwork, press **Open texture pack folder**
