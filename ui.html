@@ -26,7 +26,14 @@ select { background:var(--button); cursor:pointer; }
 
 main { flex:1; min-width:0; display:flex; flex-direction:column; gap:12px; }
 #boardArea { flex:1; min-height:0; container-type:size; display:flex; justify-content:center; align-items:center; }
-#boardRow { display:flex; gap:10px; --side:min(100cqw - 32px, 100cqh); height:var(--side); }
+#boardColumn { --side:min(100cqw - 32px, 100cqh - 52px); width:calc(var(--side) + 32px); }
+#boardRow { display:flex; gap:10px; height:var(--side); }
+.player { display:flex; align-items:center; gap:8px; height:26px; padding-left:32px; font-weight:700;
+          white-space:nowrap; overflow:hidden; }
+.player::before { content:""; width:13px; height:13px; flex-shrink:0; border-radius:3px; background:#fff;
+                  box-shadow:0 0 0 1px var(--muted); }
+.player.black::before { background:#1c1b19; }
+.player span { overflow:hidden; text-overflow:ellipsis; }
 #bar { width:22px; border-radius:4px; background:#403d39; position:relative; overflow:hidden; }
 #barFill { position:absolute; left:0; right:0; bottom:0; height:50%; background:#f4f4f4;
            transition:height .35s; }
@@ -117,11 +124,15 @@ h2 { font-size:14px; border-top:1px solid var(--line); padding-top:12px; }
 <body>
 <main>
   <div id="boardArea">
+   <div id="boardColumn">
+    <div class="player black" id="playerTop"><span></span></div>
     <div id="boardRow">
       <div id="bar"><div id="barFill"></div><div id="barText"></div></div>
       <svg id="board" viewBox="0 0 360 360" role="img" aria-label="Chess board"></svg>
       <div id="banner" aria-hidden="true"></div>
     </div>
+    <div class="player" id="playerBottom"><span></span></div>
+   </div>
   </div>
   <div id="info" aria-live="polite"><div id="headline"></div><div id="detail"></div></div>
   <div id="nav">
@@ -246,6 +257,12 @@ function drawBoard() {
          <text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">${icon}</text>`) + `</g>`;
   }
   $("board").innerHTML = out;
+
+  const names = state.players || ["White", "Black"];  // White first
+  for (const [id, black] of [["playerTop", !flipped], ["playerBottom", flipped]]) {
+    $(id).classList.toggle("black", black);
+    $(id).firstElementChild.textContent = names[+black];  // textContent: names come from the PGN
+  }
 }
 
 function drawBar() {

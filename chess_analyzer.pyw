@@ -24,7 +24,7 @@ import chess.pgn
 import chess.svg
 import webview
 
-VERSION = "1.0.4"  # raise this, then run release.ps1 to publish an update
+VERSION = "1.0.5"  # raise this, then run release.ps1 to publish an update
 REPO = "goldn3dev/chess-analyzer"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
 # chess.com's official read-only API; it needs no password.
@@ -702,6 +702,7 @@ class Api:
     def _forget_review(self):
         self._positions, self._moves, self._results, self._flags, self._drops = [], [], [], [], []
         self._index = 0
+        self._players = None  # [White's name, Black's name] while a game is being reviewed
 
     def _change(self, headline="", detail=""):
         """The board was changed by hand, which leaves any game review."""
@@ -745,7 +746,7 @@ class Api:
             "last": pair(board.peek()) if board.move_stack else None,
             "arrow": pair(self._arrow), "badge": self._badge, "bar": self._bar,
             "headline": self._headline, "detail": self._detail,
-            "review": self._summary(), "index": self._index, "over": False,
+            "review": self._summary(), "index": self._index, "over": False, "players": self._players,
             "progress": ([len(self._results), len(self._positions)]
                          if self._positions and not self._flags else None),
         }
@@ -912,6 +913,9 @@ class Api:
         self._board = positions[0].copy()
         self._change("Reviewing game...")
         self._positions, self._moves = positions, moves
+        headers = chess.pgn.read_headers(io.StringIO(text))
+        self._players = [side if headers.get(side, "?") in ("?", "") else headers[side]
+                         for side in ("White", "Black")]
 
     @locked
     def review_step(self):
@@ -1198,7 +1202,10 @@ def run_checks(engine):
     api.edit(chess.H1, "")
     assert "K" not in api.state()["fen"].split()[2]
 
+    named = api.review('[White "alice"]\n[Black "bob"]\n\n1. e4 e5 *')
+    assert named["players"] == ["alice", "bob"], named["players"]
     state = api.review("1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0")
+    assert state["players"] == ["White", "Black"], state["players"]
     while state["progress"]:
         state = api.review_step()
     flags = [m["flag"] for m in state["review"]["moves"]]
@@ -1230,7 +1237,8 @@ def run_checks(engine):
     for elo in ("", "abc", "99999", "²"):
         assert api.set_elo(elo)["review"]["grade"] == ["-", "-"]
     assert api.set_elo("1500")["review"]["grade"][0] in GRADES
-    assert api.reset()["review"] is None
+    state = api.reset()
+    assert state["review"] is None and state["players"] is None
 
     trade = chess.Board()
     for san in ("e4", "d5"):
