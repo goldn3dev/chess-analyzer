@@ -1,0 +1,6 @@
+engine/
+packs/
+settings.json
+Chess Analyzer/
+*.zip
+__pycache__/

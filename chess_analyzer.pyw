@@ -1,0 +1,855 @@
+"""Chess analyzer and game review on top of Stockfish. The interface is ui.html."""
+import base64
+import ctypes
+import functools
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from collections import namedtuple
+from pathlib import Path
+
+import chess
+import chess.engine
+import chess.pgn
+import chess.svg
+import webview
+
+VERSION = "1.0.0"  # raise this, then run release.ps1 to publish an update
+REPO = "goldn3dev/chess-analyzer"
+LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
+THINK_SECONDS = 1.0
+REVIEW_SECONDS = 0.4  # per position, so an 80-ply game takes about half a minute
+BOT_SECONDS = 0.1
+# Bot strength choices (approximate Elo); None is full strength. 1320 is Stockfish's floor.
+STRENGTHS = {"Full": None, "2500": 2500, "2000": 2000, "1600": 1600, "1320": 1320}
+
+RATINGS = {  # name: (icon, colour), in report order
+    "Brilliant": ("!!", "#1baca6"), "Great": ("!", "#5c8bb0"), "Best": ("★", "#81b64c"),
+    "Excellent": ("✔", "#96bc4b"), "Good": ("✓", "#95b08a"), "Inaccuracy": ("?!", "#e6b022"),
+    "Mistake": ("?", "#ff9f43"), "Miss": ("✕", "#ff7769"), "Blunder": ("??", "#fa412d"),
+}
+BAD = ("Mistake", "Miss", "Blunder")
+GRADES = [letter + sign for letter in "FDCBAS" for sign in ("-", "", "+")]
+# Rough accuracy a player of each rating usually reaches (our own estimate, not chess.com's).
+EXPECTED = ((100, 55), (400, 62), (800, 69), (1200, 75), (1600, 81), (2000, 86),
+            (2400, 91), (2800, 94), (3500, 97))
+VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5,
+          chess.QUEEN: 9, chess.KING: 100}
+
+# chance = White's winning chance 0..1; second = the same after the second-best move.
+Result = namedtuple("Result", "chance best second text short line")
+
+
+def version_number(tag):
+    found = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
+    return tuple(map(int, found.groups())) if found else None
+
+
+def find_update(release, current=VERSION):
+    """Pick the newer exe out of GitHub's description of the latest release, or None."""
+    newest = version_number(release.get("tag_name", ""))
+    if not newest or newest <= version_number(current):
+        return None
+    for asset in release.get("assets", []):
+        url, digest = asset.get("browser_download_url", ""), asset.get("digest") or ""
+        # Only run a file from our own releases whose checksum GitHub tells us.
+        if (asset.get("name") == "ChessAnalyzer.exe" and digest.startswith("sha256:")
+                and url.startswith(f"https://github.com/{REPO}/releases/download/")):
+            return {"version": release["tag_name"].lstrip("v"), "url": url, "sha256": digest[7:]}
+    return None
+
+
+def download(url, timeout):
+    request = urllib.request.Request(url, headers={"User-Agent": "ChessAnalyzer"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def install(data, sha256, exe):
+    """Replace the exe. Windows lets a running program be renamed, but not overwritten."""
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("the download is damaged (checksum mismatch)")
+    new, old = exe.with_suffix(".new"), exe.with_suffix(".old")
+    new.write_bytes(data)
+    old.unlink(missing_ok=True)
+    exe.rename(old)
+    try:
+        new.rename(exe)
+    except OSError:
+        old.rename(exe)
+        raise
+
+
+def remove_leftover(exe):
+    """Delete the previous version, waiting while it is still closing."""
+    for _ in range(40):
+        try:
+            return exe.with_suffix(".old").unlink(missing_ok=True)
+        except OSError:
+            time.sleep(0.5)  # if it never frees up, the next launch gets it
+
+
+def app_folder():
+    return Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
+
+
+IMAGE_TYPES = {".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp",
+               ".jpg": "image/jpeg"}
+
+
+def list_packs(folder):
+    return sorted(p.name for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []
+
+
+def load_pack(folder, name):
+    """Images from packs/<name>/ as data URLs; anything missing keeps the built-in look."""
+    pack = {"pieces": {}, "ratings": {}, "board": None}
+    if name not in list_packs(folder):  # also keeps the page from naming other folders
+        return pack
+
+    def image(stem):
+        for extension, kind in IMAGE_TYPES.items():
+            file = folder / name / (stem + extension)
+            if file.is_file() and file.stat().st_size <= 4_000_000:
+                return f"data:{kind};base64,{base64.b64encode(file.read_bytes()).decode()}"
+
+    for symbol in "PNBRQKpnbrqk":  # wP.png, bK.svg and so on
+        found = image(("w" if symbol.isupper() else "b") + symbol.upper())
+        if found:
+            pack["pieces"][symbol] = found
+    for rating in RATINGS:
+        found = image(rating.lower())
+        if found:
+            pack["ratings"][rating] = found
+    pack["board"] = image("board")
+    return pack
+
+
+def find_engine():
+    local = sorted((app_folder() / "engine").rglob("stockfish*.exe"))
+    return str(local[0]) if local else shutil.which("stockfish")
+
+
+def chance_of(score):
+    cp = score.white().score(mate_score=10000)
+    return 1 / (1 + math.exp(-0.00368208 * max(-2000, min(2000, cp))))  # Lichess's curve
+
+
+def describe(score):
+    score = score.white()
+    if score.is_mate():
+        winner = "White" if score.mate() > 0 else "Black"
+        return f"{winner} mates in {abs(score.mate())}"
+    return f"{score.score() / 100:+.2f}"
+
+
+def short(score):
+    score = score.white()
+    return f"M{abs(score.mate())}" if score.is_mate() else f"{abs(score.score()) / 100:.1f}"
+
+
+def analyze(engine, board):
+    """Return (best move or None, headline, detail, score or None)."""
+    # Stockfish can crash on impossible positions, so never send it one.
+    if not board.is_valid():
+        problems = board.status().name or str(board.status())
+        problems = problems.lower().replace("_", " ").replace("|", ", ")
+        return None, "Illegal position", problems, None
+    if board.is_game_over():
+        return None, "Game over", board.result(), None
+    info = engine.analyse(board, chess.engine.Limit(time=THINK_SECONDS))
+    best = info["pv"][0]
+    return (best, f"Best move: {board.san(best)}    {describe(info['score'])}",
+            f"Depth {info['depth']}. Line: {board.variation_san(info['pv'][:8])}", info["score"])
+
+
+def parse_pgn(text):
+    """Return (positions, moves); positions has one more entry than moves."""
+    game = chess.pgn.read_game(io.StringIO(text))
+    if game is None or game.errors or not game.next():
+        raise ValueError("that doesn't look like a game's PGN")
+    board = game.board()
+    if type(board) is not chess.Board or board.chess960 or not board.is_valid():
+        raise ValueError("only standard chess from a legal position is supported")
+    positions, moves = [board.copy()], list(game.mainline_moves())
+    for move in moves:
+        board.push(move)
+        positions.append(board.copy())
+    return positions, moves
+
+
+def evaluate(engine, board):
+    outcome = board.outcome()
+    if outcome:
+        chance = 0.5 if outcome.winner is None else float(outcome.winner)
+        return Result(chance, None, None, "Game over: " + outcome.result(), "", "")
+    lines = engine.analyse(board, chess.engine.Limit(time=REVIEW_SECONDS), multipv=2)
+    top = lines[0]
+    second = chance_of(lines[1]["score"]) if len(lines) > 1 else None
+    return Result(chance_of(top["score"]), top["pv"][0], second,
+                  describe(top["score"]), short(top["score"]),
+                  board.variation_san(top["pv"][:6]))
+
+
+def is_sacrifice(board, move):
+    """Does this move leave a piece where taking it wins material for the opponent?"""
+    piece = board.piece_at(move.from_square)
+    if piece.piece_type in (chess.PAWN, chess.KING):
+        return False
+    taken = board.piece_type_at(move.to_square)
+    after = board.copy(stack=False)
+    after.push(move)
+    takers = [VALUES[after.piece_type_at(m.from_square)] for m in after.legal_moves
+              if m.to_square == move.to_square]
+    if not takers or VALUES[piece.piece_type] - VALUES.get(taken, 0) < 2:
+        return False
+    return not after.attackers(piece.color, move.to_square) or min(takers) < VALUES[piece.piece_type]
+
+
+def classify(board, move, before, after, previous):
+    """Return (rating name, winning chance the mover gave away)."""
+    def mine(chance):
+        return chance if board.turn == chess.WHITE else 1 - chance
+
+    left = board.copy(stack=False)
+    left.push(move)
+    mate = left.is_checkmate()
+    top = move == before.best
+    drop = 0.0 if top or mate else max(0.0, mine(before.chance) - mine(after.chance))
+    if not mate and drop < 0.02:
+        if mine(after.chance) >= 0.5 and mine(before.chance) < 0.95 and is_sacrifice(board, move):
+            return "Brilliant", drop
+        recapture = (bool(board.move_stack) and board.is_capture(move)
+                     and board.peek().to_square == move.to_square)
+        if (top and before.second is not None and not recapture
+                and mine(before.chance) - mine(before.second) >= 0.15):
+            return "Great", drop
+    if top or mate:
+        return "Best", drop
+    if drop < 0.02:
+        return "Excellent", drop
+    if drop < 0.05:
+        return "Good", drop
+    # A miss: the opponent just slipped and the chance to punish it was let go.
+    if drop >= 0.10 and previous in BAD and mine(after.chance) >= 0.4:
+        return "Miss", drop
+    return ("Inaccuracy" if drop < 0.10 else "Mistake" if drop < 0.20 else "Blunder"), drop
+
+
+VERDICTS = {"Brilliant": "is brilliant", "Great": "is a great move", "Best": "is the best move",
+            "Excellent": "is excellent", "Good": "is good", "Inaccuracy": "is an inaccuracy",
+            "Mistake": "is a mistake", "Miss": "is a miss", "Blunder": "is a blunder"}
+
+
+def hanging(board, square):
+    """Can the side to move win material by taking what stands on this square?"""
+    piece = board.piece_at(square)
+    takers = [VALUES[board.piece_type_at(m.from_square)] for m in board.legal_moves
+              if m.to_square == square]
+    if not piece or not takers:
+        return False
+    return not board.attackers(piece.color, square) or min(takers) < VALUES[piece.piece_type]
+
+
+def actions(board, move):
+    """What a move does, as up to two phrases such as 'wins the knight'."""
+    piece = board.piece_type_at(move.from_square)
+    after = board.copy(stack=False)
+    after.push(move)
+    found = []
+    if board.is_castling(move):
+        found.append("castles the king to safety")
+    if move.promotion:
+        found.append("promotes to a " + chess.piece_name(move.promotion))
+    if board.is_capture(move):
+        taken = board.piece_type_at(move.to_square) or chess.PAWN  # empty means en passant
+        free = not any(m.to_square == move.to_square for m in after.legal_moves)
+        found.append(("wins the " if free else "captures the ") + chess.piece_name(taken))
+    if after.is_check():
+        found.append("gives check")
+    for square in after.attacks(move.to_square):
+        target = after.piece_at(square)
+        if (target and target.color != board.turn and target.piece_type != chess.KING
+                and (VALUES[target.piece_type] > VALUES[piece]
+                     or not after.attackers(target.color, square))):
+            found.append("attacks the " + chess.piece_name(target.piece_type))
+            break
+    home = 0 if board.turn == chess.WHITE else 7
+    if piece in (chess.KNIGHT, chess.BISHOP) and chess.square_rank(move.from_square) == home:
+        found.append("develops the " + chess.piece_name(piece))
+    if piece == chess.PAWN and move.to_square in (chess.D4, chess.E4, chess.D5, chess.E5):
+        found.append("fights for the centre")
+    return " and ".join(found[:2])
+
+
+def comment(board, move, flag, before, after):
+    """A few plain sentences about one move."""
+    mover, other = ("White", "Black") if board.turn == chess.WHITE else ("Black", "White")
+    left = board.copy(stack=False)
+    left.push(move)
+    if left.is_checkmate():
+        return f"Checkmate! {mover} wins the game."
+    if left.is_stalemate():
+        return "Stalemate, so the game is a draw."
+    best = before.best if before.best != move else None
+    said = []
+    if flag in ("Inaccuracy", *BAD):
+        if f"{other} mates" in after.text:
+            said.append(f"This lets {other} force checkmate.")
+        elif after.best and left.is_capture(after.best) and hanging(left, after.best.to_square):
+            name = chess.piece_name(left.piece_type_at(after.best.to_square))
+            square = chess.square_name(after.best.to_square)
+            said.append(f"Now {other} can win the {name} on {square} with {left.san(after.best)}.")
+        elif after.best:
+            said.append(f"{other}'s strongest reply is {left.san(after.best)}.")
+        if f"{mover} mates" in before.text and f"{mover} mates" not in after.text:
+            said.append(f"{mover} had a forced checkmate here.")
+        if best:
+            why = actions(board, best)
+            said.append(f"{board.san(best)} was better" + (f": it {why}." if why else "."))
+    else:
+        why = actions(board, move)
+        if flag == "Brilliant":
+            said.append("A real sacrifice: the piece can be taken, but it's worth it.")
+        elif flag == "Great":
+            said.append("A key find. The next-best move was clearly worse.")
+        if why:
+            said.append(f"This {why}.")
+        if best:
+            said.append(f"{board.san(best)} was slightly stronger.")
+    lead = "White" if after.chance >= 0.5 else "Black"
+    edge = abs(after.chance - 0.5)
+    said.append("The game is balanced." if edge < 0.12 else
+                f"{lead} is {'slightly better' if edge < 0.22 else 'clearly better' if edge < 0.38 else 'winning'}.")
+    return " ".join(said)
+
+
+def accuracy_of(drops):
+    """Game accuracy 0..100 from each move's lost winning chance, or None with no moves."""
+    scores = [max(0.0, min(100.0, 103.1668 * math.exp(-4.354 * d) - 3.1669)) for d in drops]
+    if not scores:
+        return None
+    harmonic = len(scores) / sum(1 / max(s, 1) for s in scores)
+    return min(100.0, (sum(scores) / len(scores) + harmonic) / 2)
+
+
+def expected_accuracy(elo):
+    for (low, a), (high, b) in zip(EXPECTED, EXPECTED[1:]):
+        if elo <= high:
+            return a + (b - a) * max(0, elo - low) / (high - low)
+    return EXPECTED[-1][1]
+
+
+def grade(accuracy, elo):
+    """C means played as usual for this rating; 100% is always S+."""
+    expected = expected_accuracy(elo)
+    gap = accuracy - expected
+    middle = GRADES.index("C")
+    step = middle + (gap / (100 - expected) * (len(GRADES) - 1 - middle) if gap > 0 else gap / 2.5)
+    return GRADES[max(0, min(len(GRADES) - 1, round(step)))]
+
+
+def game_rating(accuracy, elo):
+    return max(100, min(3500, round((elo + 30 * (accuracy - expected_accuracy(elo))) / 50) * 50))
+
+
+def locked(method):
+    """The window calls these from several threads; run them one at a time, return the state."""
+    @functools.wraps(method)
+    def wrapper(self, *args):
+        with self._lock:
+            try:
+                extra = method(self, *args) or {}
+            except chess.engine.EngineError as error:
+                self._headline, self._detail = "Engine error", f"Restart the app. {error}"
+                extra = {"over": True}
+            return {**self._state(), **extra}
+    return wrapper
+
+
+class Api:
+    """Everything the page can call. Underscored attributes stay private to Python."""
+
+    def __init__(self, engine):
+        self._engine = engine
+        self._lock = threading.RLock()
+        self._window = None
+        self._update = None
+        self._elo = 800
+        self._board = chess.Board()
+        self._change("Ready", "Paste a game to review it, or move pieces and press Analyze.")
+
+    # ---- state ----
+    def _forget_review(self):
+        self._positions, self._moves, self._results, self._flags, self._drops = [], [], [], [], []
+        self._index = 0
+
+    def _change(self, headline="", detail=""):
+        """The board was changed by hand, which leaves any game review."""
+        self._forget_review()
+        self._arrow = self._badge = self._bar = None
+        self._best_shown = False
+        self._headline = headline or ("White to move" if self._board.turn else "Black to move")
+        self._detail = detail
+
+    def _summary(self):
+        if not self._flags:
+            return None
+        sides = [[(f, d) for i, (f, d) in enumerate(zip(self._flags, self._drops))
+                  if self._positions[i].turn == color] for color in (chess.WHITE, chess.BLACK)]
+        accuracy = [accuracy_of([d for _, d in side]) for side in sides]
+        graded = [a is not None and self._elo is not None for a in accuracy]
+        return {
+            "accuracy": ["-" if a is None else f"{a:.1f}" for a in accuracy],
+            "counts": {name: [sum(f == name for f, _ in side) for side in sides] for name in RATINGS},
+            "rating": [game_rating(a, self._elo) if ok else "-" for a, ok in zip(accuracy, graded)],
+            "grade": [grade(a, self._elo) if ok else "-" for a, ok in zip(accuracy, graded)],
+            "moves": [{"san": self._positions[i].san(move), "flag": flag,
+                       "number": self._positions[i].fullmove_number,
+                       "white": self._positions[i].turn}
+                      for i, (move, flag) in enumerate(zip(self._moves, self._flags))],
+        }
+
+    def _state(self):
+        board = self._board
+        pair = lambda move: [move.from_square, move.to_square] if move else None
+        capture = False
+        if board.move_stack:
+            earlier = board.copy()
+            capture = earlier.is_capture(earlier.pop())
+        return {
+            "capture": capture, "check": board.is_check(), "mate": board.is_checkmate(),
+            "showing_best": self._best_shown,
+            "pieces": [board.piece_at(s).symbol() if board.piece_at(s) else "" for s in chess.SQUARES],
+            "legal": [pair(m) for m in board.legal_moves] if board.is_valid() else [],
+            "fen": board.fen(), "turn": board.turn,
+            "last": pair(board.peek()) if board.move_stack else None,
+            "arrow": pair(self._arrow), "badge": self._badge, "bar": self._bar,
+            "headline": self._headline, "detail": self._detail,
+            "review": self._summary(), "index": self._index, "over": False,
+            "progress": ([len(self._results), len(self._positions)]
+                         if self._positions and not self._flags else None),
+        }
+
+    @locked
+    def state(self):
+        pass
+
+    def assets(self):
+        pieces = {s: f'<svg width="45" height="45" viewBox="0 0 45 45">{g}</svg>' for s, g in chess.svg.PIECES.items()}
+        try:
+            settings = json.loads((app_folder() / "settings.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            settings = {}
+        return {"pieces": pieces, "ratings": RATINGS, "strengths": list(STRENGTHS), "version": VERSION,
+                "packs": list_packs(app_folder() / "packs"), "settings": settings}
+
+    # ---- looks ----
+    def pack(self, name):
+        return load_pack(app_folder() / "packs", name)
+
+    def save_settings(self, board, pack):
+        try:
+            (app_folder() / "settings.json").write_text(
+                json.dumps({"board": board, "pack": pack}), encoding="utf-8")
+        except OSError:
+            pass  # read-only folder: the choice just lasts for this session
+
+    def open_packs(self):
+        folder = app_folder() / "packs"
+        folder.mkdir(exist_ok=True)
+        os.startfile(folder)
+
+    # ---- updates (not locked, so a slow network never freezes the board) ----
+    def check_update(self):
+        if not getattr(sys, "frozen", False):  # running from source: use git instead
+            return None
+        try:
+            self._update = find_update(json.loads(download(LATEST_RELEASE, 10)))
+        except (OSError, ValueError):  # offline, rate limited or nothing released yet
+            return None
+        return self._update and self._update["version"]
+
+    def install_update(self):
+        """Return an error message, or None after starting the new version."""
+        if not self._update:
+            return "No update to install."
+        exe = Path(sys.executable)
+        try:
+            install(download(self._update["url"], 60), self._update["sha256"], exe)
+            # The variable makes the new copy unpack itself instead of reusing this one's files.
+            subprocess.Popen([str(exe)], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+        except (OSError, ValueError) as error:
+            return f"Update failed: {error}"
+        threading.Timer(0.5, self._window.destroy).start()
+        return None
+
+    # ---- playing and editing ----
+    @locked
+    def move(self, start, end):
+        # shortcut: always promotes to a queen, add a picker if underpromotion matters.
+        for promotion in (None, chess.QUEEN):
+            move = chess.Move(start, end, promotion)
+            if self._board.is_valid() and move in self._board.legal_moves:
+                self._board.push(move)
+                return self._change()
+
+    @locked
+    def edit(self, square, symbol):
+        if square not in chess.SQUARES or symbol not in (*"PNBRQKpnbrqk", ""):
+            return
+        if symbol:
+            self._board.set_piece_at(square, chess.Piece.from_symbol(symbol))
+        else:
+            self._board.remove_piece_at(square)
+        # An edited position has no history; drop rights the pieces no longer support.
+        self._board.castling_rights = self._board.clean_castling_rights()
+        self._board.ep_square = None
+        self._board.clear_stack()
+        self._change()
+
+    @locked
+    def toggle_turn(self):
+        self._board.turn = not self._board.turn
+        self._board.ep_square = None
+        self._board.clear_stack()
+        self._change()
+
+    @locked
+    def undo(self):
+        if self._board.move_stack:
+            self._board.pop()
+            self._change()
+
+    @locked
+    def reset(self, empty=False):
+        self._board = chess.Board(None) if empty else chess.Board()
+        self._change()
+
+    @locked
+    def load_fen(self, text):
+        try:
+            self._board = chess.Board(text.strip())
+        except ValueError as error:
+            self._headline, self._detail = "Bad FEN", str(error)
+            return
+        self._change()
+
+    @locked
+    def analyze(self):
+        self._analyze()
+
+    def _analyze(self):
+        if self._positions and not self._flags:
+            self._forget_review()
+        self._arrow, self._headline, self._detail, score = analyze(self._engine, self._board)
+        self._badge = None
+        self._bar = score and [chance_of(score), short(score)]
+
+    @locked
+    def bot_move(self, white, black):
+        outcome = self._board.outcome(claim_draw=True)
+        if outcome or not self._board.is_valid():
+            reason = (f"{outcome.result()} by {outcome.termination.name.lower().replace('_', ' ')}"
+                      if outcome else "Illegal position")
+            self._headline, self._detail = "Game over", reason
+            return {"over": True}
+        elo = STRENGTHS[white if self._board.turn else black]
+        # python-chess applies these to this call only, so analysis stays full strength.
+        options = {"UCI_LimitStrength": True, "UCI_Elo": elo} if elo else {}
+        played = self._engine.play(self._board, chess.engine.Limit(time=BOT_SECONDS),
+                                   options=options, info=chess.engine.INFO_SCORE)
+        side = "White" if self._board.turn else "Black"
+        headline = f"{self._board.fullmove_number}. {side} played {self._board.san(played.move)}"
+        self._board.push(played.move)
+        self._change(headline)
+        score = played.info.get("score")
+        self._bar = score and [chance_of(score), short(score)]
+
+    # ---- game review ----
+    @locked
+    def review(self, text):
+        try:
+            positions, moves = parse_pgn(text)
+        except ValueError as error:
+            self._headline, self._detail = "Can't review that", str(error)
+            return
+        self._board = positions[0].copy()
+        self._change("Reviewing game...")
+        self._positions, self._moves = positions, moves
+
+    @locked
+    def review_step(self):
+        """Analyze one more position; the page calls this until progress is gone."""
+        if not self._positions or self._flags:
+            return
+        self._results.append(evaluate(self._engine, self._positions[len(self._results)]))
+        if len(self._results) < len(self._positions):
+            return
+        for i, move in enumerate(self._moves):
+            flag, drop = classify(self._positions[i], move, self._results[i], self._results[i + 1],
+                                  self._flags[-1] if self._flags else None)
+            self._flags.append(flag)
+            self._drops.append(drop)
+        self._show(0)
+
+    def _show(self, index):
+        """The position after `index` moves; the arrow is what should have been played."""
+        self._index = max(0, min(len(self._moves), index))
+        self._board = self._positions[self._index].copy()
+        result = self._results[self._index]
+        self._bar = [result.chance, result.short]
+        self._arrow = self._badge = None
+        self._best_shown = False
+        if not self._index:
+            self._headline, self._detail = "Review ready", "Press ▶ or the Right arrow key."
+            return
+        before, move = self._positions[self._index - 1], self._moves[self._index - 1]
+        previous = self._results[self._index - 1]
+        self._badge = self._flags[self._index - 1]
+        self._headline = f"{before.san(move)} {VERDICTS[self._badge]}"
+        self._detail = comment(before, move, self._badge, previous, result)
+        if previous.best and previous.best != move:
+            self._arrow = previous.best
+
+    @locked
+    def show(self, index):
+        if self._flags:
+            self._show(index)
+
+    @locked
+    def show_best(self):
+        """Swap the played move for the engine's choice, or swap back."""
+        if not self._flags:
+            return self._analyze()
+        if self._best_shown or not self._index:
+            return self._show(self._index)
+        before, move = self._positions[self._index - 1], self._moves[self._index - 1]
+        previous = self._results[self._index - 1]
+        if previous.best == move:
+            self._headline = f"{before.san(move)} was already the best move"
+            self._detail = "There was nothing better here."
+            return
+        self._board = before.copy()
+        self._board.push(previous.best)
+        self._arrow, self._badge, self._best_shown = previous.best, "Best", True
+        self._bar = [previous.chance, previous.short]
+        why = actions(before, previous.best)
+        self._headline = f"You could have played {before.san(previous.best)}"
+        self._detail = (f"It {why}. " if why else "") + f"Expected line: {previous.line}"
+
+    @locked
+    def next_mistake(self):
+        for i in range(self._index, len(self._flags)):
+            if self._flags[i] in BAD:
+                return self._show(i + 1)
+        if self._flags:
+            self._headline, self._detail = "No more mistakes", "Nothing bad after this move."
+
+    @locked
+    def set_elo(self, text):
+        text = str(text).strip()
+        self._elo = int(text) if text.isdecimal() and 100 <= int(text) <= 3500 else None
+
+    # ---- window ----
+    def window_style(self, overlay, dark):
+        if not self._window:
+            return
+        # pywebview's own on_top setter deadlocks when called from the page, so ask Windows.
+        user32 = ctypes.windll.user32
+        handle = self._window.native.Handle.ToInt32()
+        topmost = ctypes.c_void_p(-1 if overlay else -2)
+        user32.SetWindowPos(handle, topmost, 0, 0, 0, 0, 0x13)  # keep position, size and focus
+        user32.SetWindowLongW(handle, -20, user32.GetWindowLongW(handle, -20) | 0x80000)  # layered
+        user32.SetLayeredWindowAttributes(handle, 0, 225 if overlay else 255, 2)
+        value = ctypes.c_int(bool(dark))  # match the title bar
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(value), 4)
+
+
+def open_window(engine, **options):
+    api = Api(engine)
+    page = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "ui.html"
+    api._window = webview.create_window(
+        "Chess Analyzer", html=page.read_text(encoding="utf-8"), js_api=api,
+        width=1060, height=760, min_size=(860, 600), background_color="#302e2b", **options)
+    return api
+
+
+def check_page(api):
+    """Drive the real page and make sure clicks reach Python and come back."""
+    def js(code):
+        return api._window.evaluate_js(code)
+
+    def wait(condition, seconds=40):
+        end = time.time() + seconds
+        while not js(condition):
+            assert time.time() < end, "timed out waiting for " + condition
+            time.sleep(0.1)
+
+    wait("!!(window.state && document.querySelectorAll('#board .piece').length === 32)")
+    js("squareClick(12); squareClick(28)")  # e2-e4
+    wait("state.fen.startsWith('rnbqkbnr/pppppppp/8/8/4P3')")
+    js("$('pgn').value = '1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0'; $('reviewButton').click()")
+    wait("!!state.review")
+    assert js("document.querySelector('#board .piece').getBBox().width <= 45")
+    assert js("$('report').textContent.includes('Blunder') && $('moves').children.length > 0")
+    js("$('mistake').click()")
+    wait("state.badge === 'Blunder' && !!document.querySelector('#board .badge')")
+    js("$('best').click()")
+    wait("state.showing_best && $('best').textContent === 'Back to game'")
+    js("$('best').click()")
+    wait("!state.showing_best")
+    # Every rating's sound and animation has to run without a script error.
+    js("for (const name in assets.ratings) { playRating(name); celebrate(name, 28); }")
+    js("$('boardTheme').value = 'Blue'; drawBoard()")
+    assert js("$('board').innerHTML.includes('#8ca2ad')")
+    js("pack = {pieces: {P: 'data:image/png;base64,'}, ratings: {Best: 'data:image/png;base64,'}, board: null};"
+       "drawBoard(); drawReport()")
+    assert js("!!document.querySelector('#board .piece image') && !!document.querySelector('#report img')")
+    js("$('dark').click()")
+    wait("document.body.classList.contains('light')")
+    assert js("errors.join('; ')") == "", js("errors.join('; ')")
+
+
+def check(engine):
+    assert GRADES[0] == "F-" and GRADES[-1] == "S+"
+    assert grade(100, 100) == grade(100, 3000) == "S+" and grade(0, 800) == "F-"
+    assert grade(expected_accuracy(1200), 1200) == "C"
+    assert GRADES.index(grade(85, 800)) > GRADES.index(grade(85, 2000))
+    assert accuracy_of([]) is None and accuracy_of([0, 0]) > 99.9
+    assert accuracy_of([0.4, 0.4]) < 60
+    # A knight put where a pawn takes it is a sacrifice; a developing move is not.
+    assert is_sacrifice(chess.Board("4k3/8/3p4/8/8/5N2/8/4K3 w - - 0 1"),
+                        chess.Move.from_uci("f3e5"))
+    assert not is_sacrifice(chess.Board(), chess.Move.from_uci("g1f3"))
+
+    def release(tag, name="ChessAnalyzer.exe", digest="sha256:ab", host=REPO):
+        url = f"https://github.com/{host}/releases/download/{tag}/{name}"
+        return {"tag_name": tag, "assets": [{"name": name, "digest": digest,
+                                             "browser_download_url": url}]}
+
+    assert find_update(release("v1.0.1"), "1.0.0")["version"] == "1.0.1"
+    assert find_update(release("v1.10.0"), "1.9.0")
+    for ignored in (release("v1.0.0"), release("v0.9.0"), release("nightly"), {},
+                    release("v2.0.0", name="other.exe"), release("v2.0.0", digest=None),
+                    release("v2.0.0", host="someone/else")):
+        assert find_update(ignored, "1.0.0") is None, ignored
+    with tempfile.TemporaryDirectory() as folder:
+        exe = Path(folder, "ChessAnalyzer.exe")
+        exe.write_bytes(b"old")
+        try:
+            install(b"tampered", hashlib.sha256(b"new").hexdigest(), exe)
+            raise AssertionError("installed a file with the wrong checksum")
+        except ValueError:
+            assert exe.read_bytes() == b"old"
+        install(b"new", hashlib.sha256(b"new").hexdigest(), exe)
+        assert exe.read_bytes() == b"new" and exe.with_suffix(".old").read_bytes() == b"old"
+        remove_leftover(exe)
+        assert not exe.with_suffix(".old").exists()
+
+    with tempfile.TemporaryDirectory() as folder:
+        packs = Path(folder, "packs")
+        Path(packs, "mine").mkdir(parents=True)
+        Path(packs, "mine", "wN.svg").write_text("<svg/>")
+        Path(packs, "mine", "brilliant.png").write_bytes(b"x")
+        Path(folder, "wQ.svg").write_text("<svg/>")
+        loaded = load_pack(packs, "mine")
+        assert list(loaded["pieces"]) == ["N"] and list(loaded["ratings"]) == ["Brilliant"]
+        assert loaded["pieces"]["N"].startswith("data:image/svg+xml;base64,") and not loaded["board"]
+        assert load_pack(packs, "..") == {"pieces": {}, "ratings": {}, "board": None}
+
+    api = Api(engine)
+    api.load_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
+    assert api.analyze()["arrow"] == [chess.A1, chess.A8]
+    assert api.bot_move("Full", "Full")["last"] == [chess.A1, chess.A8]
+    assert api.bot_move("Full", "Full")["detail"] == "1-0 by checkmate"
+    assert api.reset(True) and api.analyze()["headline"] == "Illegal position"
+    assert api.load_fen("nonsense")["headline"] == "Bad FEN"
+    for bad in ("", "not a game", "1. e4 e5 2. Ke3"):
+        assert api.review(bad)["headline"] == "Can't review that", bad
+    api.reset()
+    api.edit(chess.H1, "")
+    assert "K" not in api.state()["fen"].split()[2]
+
+    state = api.review("1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0")
+    while state["progress"]:
+        state = api.review_step()
+    flags = [m["flag"] for m in state["review"]["moves"]]
+    assert flags[5] == "Blunder" and flags[6] == "Best", flags
+    state = api.next_mistake()
+    assert state["index"] == 6 and state["badge"] == "Blunder" and state["arrow"]
+    assert state["headline"] == "Nf6 is a blunder" and "force checkmate" in state["detail"], state
+    best = api.show_best()
+    assert best["showing_best"] and best["headline"].startswith("You could have played"), best
+    assert best["badge"] == "Best" and best["last"] == best["arrow"] and "line" in best["detail"]
+    back = api.show_best()
+    assert not back["showing_best"] and back["badge"] == "Blunder"
+    state = api.show(9999)
+    assert state["capture"] and state["mate"] and "already" in api.show_best()["headline"]
+    assert state["index"] == 7 and state["detail"] == "Checkmate! White wins the game."
+    for i in range(8):
+        assert api.show(i)["detail"]
+    knight = chess.Board("4k3/8/3p4/8/8/5N2/8/4K3 w - - 0 1")
+    assert hanging(chess.Board("4k3/8/3p4/4N3/8/8/8/4K3 b - - 0 1"), chess.E5)
+    assert not hanging(knight, chess.F3)
+    assert actions(chess.Board(), chess.Move.from_uci("g1f3")) == "develops the knight"
+    assert actions(chess.Board(), chess.Move.from_uci("e2e4")) == "fights for the centre"
+    for elo in ("", "abc", "99999", "²"):
+        assert api.set_elo(elo)["review"]["grade"] == ["-", "-"]
+    assert api.set_elo("1500")["review"]["grade"][0] in GRADES
+    assert api.reset()["review"] is None
+
+    api.move(chess.E2, chess.E4)
+    api.bot_move("Full", "1320")
+    assert engine.protocol.config["UCI_LimitStrength"] and engine.protocol.config["UCI_Elo"] == 1320
+    api.analyze()
+    assert not engine.protocol.config["UCI_LimitStrength"]
+
+    failure = []
+    page = open_window(engine, hidden=True)
+
+    def drive():
+        try:
+            check_page(page)
+        except Exception as error:
+            failure.append(error)
+        finally:
+            time.sleep(0.5)  # let the last replies reach the page before it goes away
+            page._window.destroy()
+
+    webview.start(drive)
+    if failure:
+        raise failure[0]
+    print("all checks passed")
+
+
+def main():
+    if getattr(sys, "frozen", False):
+        threading.Thread(target=remove_leftover, args=[Path(sys.executable)], daemon=True).start()
+    path = find_engine()
+    if not path:
+        ctypes.windll.user32.MessageBoxW(
+            0, "Stockfish not found. Keep the 'engine' folder next to this program.",
+            "Chess Analyzer", 0x10)
+        sys.exit(1)
+    # Without the flag the windowed exe would pop up a console for Stockfish.
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with chess.engine.SimpleEngine.popen_uci(path, creationflags=flags) as engine:
+        if "--check" in sys.argv:
+            return check(engine)
+        open_window(engine)
+        webview.start()
+
+
+if __name__ == "__main__":
+    main()
