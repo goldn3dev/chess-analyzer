@@ -24,12 +24,13 @@ import chess.pgn
 import chess.svg
 import webview
 
-VERSION = "1.0.0"  # raise this, then run release.ps1 to publish an update
+VERSION = "1.0.1"  # raise this, then run release.ps1 to publish an update
 REPO = "goldn3dev/chess-analyzer"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
 THINK_SECONDS = 1.0
 REVIEW_SECONDS = 0.4  # per position, so an 80-ply game takes about half a minute
 BOT_SECONDS = 0.1
+EXPLAIN_SECONDS, THREAT_SECONDS = 1.0, 0.4
 # Bot strength choices (approximate Elo); None is full strength. 1320 is Stockfish's floor.
 STRENGTHS = {"Full": None, "2500": 2500, "2000": 2000, "1600": 1600, "1320": 1320}
 
@@ -133,6 +134,25 @@ def load_pack(folder, name):
             pack["ratings"][rating] = found
     pack["board"] = image("board")
     return pack
+
+
+def read_clipboard():
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.GetClipboardData.restype = kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(13)  # Unicode text
+        pointer = handle and kernel32.GlobalLock(handle)
+        if not pointer:
+            return ""
+        try:
+            return ctypes.wstring_at(pointer)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
 
 
 def find_engine():
@@ -292,6 +312,99 @@ def actions(board, move):
     return " and ".join(found[:2])
 
 
+def standing(chance):
+    """'The game is balanced' and friends, from White's winning chance."""
+    lead, edge = "White" if chance >= 0.5 else "Black", abs(chance - 0.5)
+    if edge < 0.12:
+        return "the game balanced"
+    degree = "slightly better" if edge < 0.22 else "clearly better" if edge < 0.38 else "winning"
+    return f"{lead} {degree}"
+
+
+def material(board, color):
+    """Points of material `color` is ahead by."""
+    return sum(VALUES[p.piece_type] * (1 if p.color == color else -1)
+               for p in board.piece_map().values() if p.piece_type != chess.KING)
+
+
+def narrate(board, move):
+    """One sentence on what a move in a line does."""
+    mover = "White" if board.turn == chess.WHITE else "Black"
+    after = board.copy(stack=False)
+    after.push(move)
+    if after.is_checkmate():
+        return f"{mover} delivers checkmate."
+    earlier = board.copy()
+    previous = earlier.pop() if earlier.move_stack else None
+    if (previous and previous.to_square == move.to_square and earlier.is_capture(previous)
+            and board.is_capture(move)):  # answering a capture, not just taking a new arrival
+        check = " with check" if after.is_check() else ""
+        return f"{mover} takes back on {chess.square_name(move.to_square)}{check}."
+    why = actions(board, move)
+    if why:
+        return f"{mover} {why}."
+    name = chess.piece_name(board.piece_type_at(move.from_square))
+    return f"{mover} moves the {name} to {chess.square_name(move.to_square)}."
+
+
+def threat_of(engine, board):
+    """What the side that just moved would do next if the opponent did nothing, or None."""
+    if board.is_check() or board.is_game_over():
+        return None
+    passed = board.copy(stack=False)
+    passed.turn, passed.ep_square = not passed.turn, None
+    if not passed.is_valid() or passed.is_game_over():
+        return None
+    info = engine.analyse(passed, chess.engine.Limit(time=THREAT_SECONDS))
+    move, mate = info["pv"][0], info["score"].relative.mate()
+    mover, other = ("White", "Black") if passed.turn == chess.WHITE else ("Black", "White")
+    if mate is not None and mate > 0:
+        threat = f"to force checkmate, starting with {passed.san(move)}"
+    elif passed.is_capture(move) and hanging(passed, move.to_square):
+        name = chess.piece_name(passed.piece_type_at(move.to_square))
+        threat = f"to win the {name} on {chess.square_name(move.to_square)} with {passed.san(move)}"
+    else:
+        return None
+    return f"If {other} ignores it, {mover} threatens {threat}."
+
+
+def explain(engine, board, best):
+    """Why `best` is best: what it does, the likely continuation and where that leads."""
+    info = engine.analyse(board, chess.engine.Limit(time=EXPLAIN_SECONDS), root_moves=[best])
+    mover = "White" if board.turn == chess.WHITE else "Black"
+    san, why = board.san(best), actions(board, best)
+    intro = [f"{mover} plays {san}, which {why}." if why else
+             f"{san} is a quiet move: no capture or check, it improves {mover}'s position."]
+    walk, steps, ahead = board.copy(), [], list(info["pv"])
+    for i in range(12):
+        if not ahead:  # Stockfish often reports only a move or two, so ask again from here
+            if walk.is_game_over():
+                break
+            ahead = list(engine.analyse(walk, chess.engine.Limit(time=THREAT_SECONDS))["pv"])
+        move = ahead.pop(0)
+        # About four moves each, but never stop in the middle of an exchange.
+        if i >= 8 and not walk.is_capture(move):
+            break
+        number = f"{walk.fullmove_number}{'.' if walk.turn else '...'}"
+        steps.append({"move": f"{number} {walk.san(move)}", "text": narrate(walk, move)})
+        walk.push(move)
+        if i == 0:
+            threat = threat_of(engine, walk)
+            if threat:
+                intro.append(threat)
+    chance = chance_of(info["score"])
+    if walk.is_checkmate():
+        outcome = [f"This line ends with {'Black' if walk.turn else 'White'} giving checkmate."]
+    else:
+        gain = material(walk, board.turn) - material(board, board.turn)
+        points = f"{abs(gain)} point{'s' if abs(gain) != 1 else ''} of material"
+        outcome = [f"By the end of this line {mover} has gained {points}." if gain > 0 else
+                   f"By the end of this line {mover} has given up {points}, the best deal available."
+                   if gain < 0 else "Material stays even through this line."]
+        outcome.append(f"The engine judges {standing(chance)} ({describe(info['score'])}).")
+    return {"title": san, "intro": intro, "steps": steps, "outcome": outcome}
+
+
 def comment(board, move, flag, before, after):
     """A few plain sentences about one move."""
     mover, other = ("White", "Black") if board.turn == chess.WHITE else ("Black", "White")
@@ -327,10 +440,9 @@ def comment(board, move, flag, before, after):
             said.append(f"This {why}.")
         if best:
             said.append(f"{board.san(best)} was slightly stronger.")
-    lead = "White" if after.chance >= 0.5 else "Black"
-    edge = abs(after.chance - 0.5)
-    said.append("The game is balanced." if edge < 0.12 else
-                f"{lead} is {'slightly better' if edge < 0.22 else 'clearly better' if edge < 0.38 else 'winning'}.")
+    verdict = standing(after.chance)
+    said.append("The game is balanced." if verdict.startswith("the game") else
+                verdict.replace(" ", " is ", 1) + ".")
     return " ".join(said)
 
 
@@ -397,7 +509,7 @@ class Api:
     def _change(self, headline="", detail=""):
         """The board was changed by hand, which leaves any game review."""
         self._forget_review()
-        self._arrow = self._badge = self._bar = None
+        self._arrow = self._badge = self._bar = self._explain = None
         self._best_shown = False
         self._headline = headline or ("White to move" if self._board.turn else "Black to move")
         self._detail = detail
@@ -429,7 +541,7 @@ class Api:
             capture = earlier.is_capture(earlier.pop())
         return {
             "capture": capture, "check": board.is_check(), "mate": board.is_checkmate(),
-            "showing_best": self._best_shown,
+            "showing_best": self._best_shown, "explain": self._explain,
             "pieces": [board.piece_at(s).symbol() if board.piece_at(s) else "" for s in chess.SQUARES],
             "legal": [pair(m) for m in board.legal_moves] if board.is_valid() else [],
             "fen": board.fen(), "turn": board.turn,
@@ -453,6 +565,9 @@ class Api:
             settings = {}
         return {"pieces": pieces, "ratings": RATINGS, "strengths": list(STRENGTHS), "version": VERSION,
                 "packs": list_packs(app_folder() / "packs"), "settings": settings}
+
+    def paste(self):
+        return read_clipboard()
 
     # ---- looks ----
     def pack(self, name):
@@ -553,7 +668,8 @@ class Api:
         if self._positions and not self._flags:
             self._forget_review()
         self._arrow, self._headline, self._detail, score = analyze(self._engine, self._board)
-        self._badge = None
+        self._badge = self._explain = None
+        self._best_shown = False
         self._bar = score and [chance_of(score), short(score)]
 
     @locked
@@ -609,7 +725,7 @@ class Api:
         self._board = self._positions[self._index].copy()
         result = self._results[self._index]
         self._bar = [result.chance, result.short]
-        self._arrow = self._badge = None
+        self._arrow = self._badge = self._explain = None
         self._best_shown = False
         if not self._index:
             self._headline, self._detail = "Review ready", "Press ▶ or the Right arrow key."
@@ -629,24 +745,34 @@ class Api:
 
     @locked
     def show_best(self):
-        """Swap the played move for the engine's choice, or swap back."""
+        """Explain the engine's choice (replacing the played move in a review), or go back."""
         if not self._flags:
-            return self._analyze()
+            if self._best_shown:
+                return self._change()
+            self._analyze()
+            if self._arrow:
+                self._explain = explain(self._engine, self._board, self._arrow)
+                self._best_shown = True
+            return
         if self._best_shown or not self._index:
             return self._show(self._index)
         before, move = self._positions[self._index - 1], self._moves[self._index - 1]
         previous = self._results[self._index - 1]
-        if previous.best == move:
-            self._headline = f"{before.san(move)} was already the best move"
-            self._detail = "There was nothing better here."
+        if previous.best is None:
             return
+        found = explain(self._engine, before, previous.best)
+        self._explain, self._best_shown = found, True
         self._board = before.copy()
         self._board.push(previous.best)
-        self._arrow, self._badge, self._best_shown = previous.best, "Best", True
+        self._arrow, self._badge = previous.best, "Best"
         self._bar = [previous.chance, previous.short]
-        why = actions(before, previous.best)
-        self._headline = f"You could have played {before.san(previous.best)}"
-        self._detail = (f"It {why}. " if why else "") + f"Expected line: {previous.line}"
+        if previous.best == move:
+            self._headline = f"{before.san(move)} was already the best move"
+        else:
+            self._headline = f"You could have played {before.san(previous.best)}"
+            result = standing(self._results[self._index].chance)
+            found["outcome"].append(f"The game move {before.san(move)} left {result} instead.")
+        self._detail = " ".join(found["intro"])
 
     @locked
     def next_mistake(self):
@@ -707,6 +833,7 @@ def check_page(api):
     wait("state.badge === 'Blunder' && !!document.querySelector('#board .badge')")
     js("$('best').click()")
     wait("state.showing_best && $('best').textContent === 'Back to game'")
+    assert js("!$('explain').hidden && $('explain').querySelectorAll('.step').length > 1")
     js("$('best').click()")
     wait("!state.showing_best")
     # Every rating's sound and animation has to run without a script error.
@@ -791,11 +918,16 @@ def check(engine):
     assert state["headline"] == "Nf6 is a blunder" and "force checkmate" in state["detail"], state
     best = api.show_best()
     assert best["showing_best"] and best["headline"].startswith("You could have played"), best
-    assert best["badge"] == "Best" and best["last"] == best["arrow"] and "line" in best["detail"]
+    assert best["badge"] == "Best" and best["last"] == best["arrow"]
+    told = best["explain"]
+    assert told["steps"][0]["move"] == "3... " + told["title"] and told["steps"][0]["text"]
+    assert 6 <= len(told["steps"]) <= 12 and "game move Nf6" in told["outcome"][-1], told
     back = api.show_best()
-    assert not back["showing_best"] and back["badge"] == "Blunder"
+    assert not back["showing_best"] and back["badge"] == "Blunder" and not back["explain"]
     state = api.show(9999)
-    assert state["capture"] and state["mate"] and "already" in api.show_best()["headline"]
+    assert state["capture"] and state["mate"]
+    last = api.show_best()
+    assert "already" in last["headline"] and "checkmate" in last["explain"]["outcome"][0], last
     assert state["index"] == 7 and state["detail"] == "Checkmate! White wins the game."
     for i in range(8):
         assert api.show(i)["detail"]
@@ -808,6 +940,22 @@ def check(engine):
         assert api.set_elo(elo)["review"]["grade"] == ["-", "-"]
     assert api.set_elo("1500")["review"]["grade"][0] in GRADES
     assert api.reset()["review"] is None
+
+    trade = chess.Board()
+    for san in ("e4", "d5"):
+        trade.push_san(san)
+    assert "takes back" not in narrate(trade, trade.parse_san("exd5"))
+    trade.push_san("exd5")
+    assert "takes back" in narrate(trade, trade.parse_san("Qxd5"))
+    queen_out = chess.Board()
+    for san in ("e4", "e5", "Bc4", "Nc6", "Qh5"):
+        queen_out.push_san(san)
+    assert "checkmate" in threat_of(engine, queen_out)
+    assert threat_of(engine, chess.Board()) is None
+    assert material(chess.Board(), chess.WHITE) == 0
+    plain = api.show_best()  # outside a review it explains the current position
+    assert plain["explain"]["steps"] and plain["arrow"] and not api.show_best()["explain"]
+    assert isinstance(api.paste(), str)
 
     api.move(chess.E2, chess.E4)
     api.bot_move("Full", "1320")
