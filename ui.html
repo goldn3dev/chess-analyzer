@@ -38,6 +38,9 @@ main { flex:1; min-width:0; display:flex; flex-direction:column; gap:12px; }
 #detail { color:var(--muted); font-size:13px; margin-top:2px; line-height:1.4; user-select:text; }
 #nav { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; }
 #nav button { min-width:44px; }
+#updates { display:flex; gap:10px; align-items:center; margin:-4px 0 -8px -4px; font-size:12px;
+           color:var(--muted); }
+#updates button { font-size:12px; font-weight:600; padding:5px 10px; }
 #boardRow { position:relative; border-radius:4px; }
 #board .badge, #board .burst { transform-box:fill-box; transform-origin:center; }
 #banner { position:absolute; left:32px; right:0; top:42%; text-align:center; pointer-events:none; opacity:0;
@@ -130,6 +133,7 @@ h2 { font-size:14px; border-top:1px solid var(--line); padding-top:12px; }
     <button id="best">Show best move</button>
     <button id="flip">Flip board</button>
   </div>
+  <div id="updates"><button id="checkUpdate">Check for updates</button><span id="checkResult" role="status"></span></div>
 </main>
 
 <aside>
@@ -416,6 +420,63 @@ function showGames(games) {
   }));
 }
 
+// ---- coming back to the app (say, after playing a game) ----
+const AWAY_MS = 30 * 1000, UPDATE_CHECK_MS = 10 * 60 * 1000;
+let lastSeen = Date.now(), updateChecked = 0, loadedName = "", newestGame = 0, loadingGames = false;
+
+async function loadGames() {
+  const name = $("username").value.trim();
+  if (loadingGames) return;
+  loadingGames = true;
+  $("loadGames").disabled = true;
+  $("gamesStatus").textContent = "Loading from chess.com...";
+  const found = await api.games(name);
+  loadingGames = false;
+  $("loadGames").disabled = false;
+  const again = name.toLowerCase() === loadedName;
+  if (again && !found.games.length) {  // a failed refresh keeps the list you already have
+    $("gamesStatus").textContent = found.error;
+    return;
+  }
+  const fresh = again ? found.games.filter(g => g.time > newestGame).length : 0;
+  loadedName = found.games.length ? name.toLowerCase() : "";
+  newestGame = found.games.length ? found.games[0].time : 0;
+  $("loadGames").textContent = loadedName ? "Refresh" : "Load games";
+  $("gamesStatus").textContent = found.error || (fresh ? `${fresh} new game${fresh > 1 ? "s" : ""}! ` : "")
+    + `Your latest ${found.games.length} games. Click one to review it.`;
+  showGames(found.games);
+}
+
+// `asked` is the button: it always checks and says what it found. Automatic checks stay quiet.
+async function checkForUpdate(asked = false) {
+  if (!asked && Date.now() - updateChecked < UPDATE_CHECK_MS) return;  // GitHub limits how often we may ask
+  updateChecked = Date.now();
+  if (asked) {
+    $("checkUpdate").disabled = true;
+    $("checkResult").textContent = "Checking...";
+  }
+  const { version, error } = await api.check_update();
+  if (version) {
+    $("updateText").textContent = `Version ${version} is available.`;
+    $("update").hidden = false;
+  }
+  if (asked) {
+    $("checkUpdate").disabled = false;
+    $("checkResult").textContent = version ? `Version ${version} is available. Press Update now.`
+      : error || `You're up to date (v${assets.version}).`;
+  }
+}
+
+// Polled as well as run on focus, because the window does not always announce that it got focus.
+function noticeReturn(focused = document.hasFocus()) {
+  if (!focused) return;
+  const away = Date.now() - lastSeen;
+  lastSeen = Date.now();
+  if (away < AWAY_MS) return;
+  checkForUpdate();
+  if ($("username").value.trim()) loadGames();
+}
+
 function render(next) {
   const previous = state;
   state = window.state = next;
@@ -541,17 +602,14 @@ window.addEventListener("pywebviewready", async () => {
   $("dark").onchange = () => { document.body.classList.toggle("light", !$("dark").checked); windowStyle(); };
   $("overlay").onchange = windowStyle;
   for (const tab of $("tabs").children) tab.onclick = () => openTab(tab.dataset.tab);
-  $("loadGames").onclick = async () => {
-    $("loadGames").disabled = true;
-    $("gamesStatus").textContent = "Loading from chess.com...";
-    const found = await api.games($("username").value);
-    $("loadGames").disabled = false;
-    $("gamesStatus").textContent = found.error || `Your latest ${found.games.length} games. Click one to review it.`;
-    showGames(found.games);
-  };
+  $("loadGames").onclick = loadGames;
   $("username").onkeydown = e => { if (e.key === "Enter") $("loadGames").click(); };
   $("username").value = assets.settings.username || "";
-  $("username").oninput = () => api.save_settings({ username: $("username").value.trim() });
+  $("username").oninput = () => {
+    const name = $("username").value.trim();
+    $("loadGames").textContent = name.toLowerCase() === loadedName ? "Refresh" : "Load games";
+    api.save_settings({ username: name });
+  };
   if (assets.settings.elo) {
     $("elo").value = assets.settings.elo;
     await api.set_elo(assets.settings.elo);
@@ -591,11 +649,10 @@ window.addEventListener("pywebviewready", async () => {
 
   render(await api.state());
   windowStyle();
-  api.check_update().then(version => {
-    if (!version) return;
-    $("updateText").textContent = `Version ${version} is available.`;
-    $("update").hidden = false;
-  });
+  $("checkUpdate").onclick = () => checkForUpdate(true);
+  checkForUpdate();
+  window.addEventListener("focus", () => noticeReturn(true));
+  setInterval(noticeReturn, 2000);
 });
 </script>
 </body>

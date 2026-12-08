@@ -8,12 +8,14 @@ It is for studying finished games. Don't use an engine during a game against ano
 
 Download `ChessAnalyzer.zip` from the [latest release](https://github.com/goldn3dev/chess-analyzer/releases/latest),
 unzip it and run `ChessAnalyzer.exe`. Keep the `engine` folder next to it.
-The app checks for a newer release on launch and updates itself when you click **Update now**.
+The app checks for a newer release on launch (or press **Check for updates**) and updates itself
+when you click **Update now**.
 
 ## Your games
 
 Under **My Games**, enter a chess.com username to list the latest games and click one to review it.
-This uses chess.com's public API, so no password is needed.
+This uses chess.com's public API, so no password is needed. The list refreshes when you come back
+to the app after 30 seconds or more away, or when you press **Refresh**.
 
 ## Looks
 

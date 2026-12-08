@@ -24,7 +24,7 @@ import chess.pgn
 import chess.svg
 import webview
 
-VERSION = "1.0.2"  # raise this, then run release.ps1 to publish an update
+VERSION = "1.0.3"  # raise this, then run release.ps1 to publish an update
 REPO = "goldn3dev/chess-analyzer"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
 # chess.com's official read-only API; it needs no password.
@@ -643,12 +643,12 @@ class Api:
     # ---- updates (not locked, so a slow network never freezes the board) ----
     def check_update(self):
         if not getattr(sys, "frozen", False):  # running from source: use git instead
-            return None
+            return {"version": None, "error": "Updates only work in the exe."}
         try:
             self._update = find_update(json.loads(download(LATEST_RELEASE, 10)))
         except (OSError, ValueError):  # offline, rate limited or nothing released yet
-            return None
-        return self._update and self._update["version"]
+            return {"version": None, "error": "Couldn't reach GitHub. Try again later."}
+        return {"version": self._update and self._update["version"], "error": None}
 
     def install_update(self):
         """Return an error message, or None after starting the new version."""
@@ -910,6 +910,26 @@ def check_page(api):
     while load_settings().get("username") != "me_1" or load_settings().get("elo") != "1234":
         assert time.time() < wait_for, load_settings()
         time.sleep(0.1)
+    js("window.calls = 0; window.reply = {error: null, games: [{color: 'white', opponent: 'a', time: 5,"
+       " outcome: 'Won', pgn: ''}]}; api.games = async () => { calls++; return reply; };"
+       " $('username').value = 'me_1'; $('loadGames').click()")
+    wait("$('loadGames').textContent === 'Refresh'")
+    js("noticeReturn(true)")  # only just here: nothing to do
+    assert js("calls") == 1
+    js("reply = {error: null, games: [{...reply.games[0], opponent: 'b', time: 9}, reply.games[0]]};"
+       " lastSeen -= AWAY_MS; noticeReturn(false)")  # long gone, but still not looking
+    assert js("calls") == 1
+    js("noticeReturn(true)")
+    wait("$('gamesStatus').textContent.startsWith('1 new game!') && $('games').children.length === 2")
+    js("reply = {error: 'offline', games: []}; $('loadGames').click()")
+    wait("$('gamesStatus').textContent === 'offline'")
+    assert js("$('games').children.length") == 2
+    for reply, shown in (("{version: null, error: null}", "You're up to date"),
+                         ("{version: null, error: 'No internet'}", "No internet"),
+                         ("{version: '9.9.9', error: null}", "Version 9.9.9 is available")):
+        js(f"api.check_update = async () => ({reply}); $('checkUpdate').click()")
+        wait(f"$('checkResult').textContent.startsWith(\"{shown}\")")
+    assert js("!$('update').hidden && !$('checkUpdate').disabled")
     js("$('dark').click()")
     wait("document.body.classList.contains('light')")
     assert js("errors.join('; ')") == "", js("errors.join('; ')")
@@ -1006,6 +1026,8 @@ def run_checks(engine):
     keeper.save_settings({"elo": "950"})
     assert load_settings() == {"username": "me_1", "elo": "950"}
     SETTINGS.unlink()
+
+    assert Api(engine).check_update()["error"] or getattr(sys, "frozen", False)
 
     api = Api(engine)
     api.load_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
