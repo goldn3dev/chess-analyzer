@@ -20,6 +20,8 @@ button.primary { background:var(--green); color:#fff; font-size:17px; font-weigh
                  box-shadow:0 4px 0 var(--greenDark); width:100%; }
 button.primary:hover { background:#95c260; }
 button.primary:active { transform:translateY(2px); box-shadow:0 2px 0 var(--greenDark); }
+button.primary:disabled { background:var(--button); color:var(--muted); box-shadow:0 4px 0 var(--line);
+                          cursor:default; transform:none; }
 :focus-visible { outline:2px solid var(--green); outline-offset:2px; }
 input, textarea, select { background:var(--card); border-radius:8px; padding:8px 10px; }
 select { background:var(--button); cursor:pointer; }
@@ -543,15 +545,23 @@ async function watchBots() {
   }
 }
 
+let latestReview = 0;
+
 async function review() {
   stopBots();
-  const run = ++reviewRun;
+  const run = latestReview = ++reviewRun;
   selected = null;
-  let next = await api.review($("pgn").value);
-  render(next);
-  while (next.progress && run === reviewRun) {
-    next = await api.review_step();
-    if (run === reviewRun) render(next);
+  $("reviewButton").disabled = true;
+  try {
+    let next = await api.review($("pgn").value);
+    render(next);
+    while (next.progress && run === reviewRun) {
+      next = await api.review_step();
+      if (run === reviewRun) render(next);
+    }
+  } finally {
+    // Also after an interruption, but not while a newer review (another game) is still running.
+    if (run === latestReview) $("reviewButton").disabled = false;
   }
 }
 

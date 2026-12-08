@@ -24,7 +24,7 @@ import chess.pgn
 import chess.svg
 import webview
 
-VERSION = "1.0.5"  # raise this, then run release.ps1 to publish an update
+VERSION = "1.0.6"  # raise this, then run release.ps1 to publish an update
 REPO = "goldn3dev/chess-analyzer"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
 # chess.com's official read-only API; it needs no password.
