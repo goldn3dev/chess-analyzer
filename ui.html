@@ -138,7 +138,7 @@ h2 { font-size:14px; border-top:1px solid var(--line); padding-top:12px; }
     <div class="switches">
       <label><input type="checkbox" id="sound" checked>Sound</label>
       <label><input type="checkbox" id="dark" checked>Dark</label>
-      <label title="Stay on top, slightly see-through"><input type="checkbox" id="overlay" checked>Overlay</label>
+      <label title="Stay on top, slightly see-through"><input type="checkbox" id="overlay">Overlay</label>
     </div>
   </header>
   <div id="update" role="status" hidden><span id="updateText"></span><button id="updateButton">Update now</button></div>
@@ -408,6 +408,7 @@ function showGames(games) {
         $("elo").value = game.rating;
         $("elo").classList.remove("bad");
         await api.set_elo(game.rating);
+        api.save_settings({ elo: String(game.rating) });
       }
       await review();
     };
@@ -532,13 +533,14 @@ window.addEventListener("pywebviewready", async () => {
   $("fen").onkeydown = e => { if (e.key === "Enter") { e.target.blur(); act("load_fen", e.target.value); } };
   $("elo").oninput = async e => {
     const n = Number(e.target.value);
-    e.target.classList.toggle("bad", !(n >= 100 && n <= 3500));
+    const valid = n >= 100 && n <= 3500;
+    e.target.classList.toggle("bad", !valid);
+    if (valid) api.save_settings({ elo: e.target.value.trim() });
     render(await api.set_elo(e.target.value));
   };
   $("dark").onchange = () => { document.body.classList.toggle("light", !$("dark").checked); windowStyle(); };
   $("overlay").onchange = windowStyle;
   for (const tab of $("tabs").children) tab.onclick = () => openTab(tab.dataset.tab);
-  const saveSettings = () => api.save_settings($("boardTheme").value, $("packName").value, $("username").value.trim());
   $("loadGames").onclick = async () => {
     $("loadGames").disabled = true;
     $("gamesStatus").textContent = "Loading from chess.com...";
@@ -546,10 +548,14 @@ window.addEventListener("pywebviewready", async () => {
     $("loadGames").disabled = false;
     $("gamesStatus").textContent = found.error || `Your latest ${found.games.length} games. Click one to review it.`;
     showGames(found.games);
-    if (found.games.length) saveSettings();
   };
   $("username").onkeydown = e => { if (e.key === "Enter") $("loadGames").click(); };
   $("username").value = assets.settings.username || "";
+  $("username").oninput = () => api.save_settings({ username: $("username").value.trim() });
+  if (assets.settings.elo) {
+    $("elo").value = assets.settings.elo;
+    await api.set_elo(assets.settings.elo);
+  }
   document.onkeydown = e => {
     if (e.target.matches("input, textarea, select") || e.ctrlKey || e.altKey || e.metaKey) return;
     const steps = { ArrowLeft: -1, ArrowRight: 1, Home: -9999, End: 9999 };
@@ -579,7 +585,7 @@ window.addEventListener("pywebviewready", async () => {
     pack = await api.pack($("packName").value);
     drawBoard();
     drawReport();
-    saveSettings();
+    api.save_settings({ board: $("boardTheme").value, pack: $("packName").value });
   };
   $("openPacks").onclick = () => api.open_packs();
 

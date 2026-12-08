@@ -183,6 +183,21 @@ def read_clipboard():
         user32.CloseClipboard()
 
 
+# In AppData, so choices survive updates and fresh downloads into another folder.
+SETTINGS = Path(os.environ.get("APPDATA", Path.home()), "ChessAnalyzer", "settings.json")
+
+
+def load_settings():
+    for file in (SETTINGS, app_folder() / "settings.json"):  # the second is where 1.0.1 saved
+        try:
+            found = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(found, dict):
+            return found
+    return {}
+
+
 def find_engine():
     local = sorted((app_folder() / "engine").rglob("stockfish*.exe"))
     return str(local[0]) if local else shutil.which("stockfish")
@@ -587,10 +602,7 @@ class Api:
 
     def assets(self):
         pieces = {s: f'<svg width="45" height="45" viewBox="0 0 45 45">{g}</svg>' for s, g in chess.svg.PIECES.items()}
-        try:
-            settings = json.loads((app_folder() / "settings.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            settings = {}
+        settings = load_settings()
         return {"pieces": pieces, "ratings": RATINGS, "strengths": list(STRENGTHS), "version": VERSION,
                 "packs": list_packs(app_folder() / "packs"), "settings": settings}
 
@@ -614,12 +626,14 @@ class Api:
     def pack(self, name):
         return load_pack(app_folder() / "packs", name)
 
-    def save_settings(self, board, pack, username=""):
-        try:
-            (app_folder() / "settings.json").write_text(
-                json.dumps({"board": board, "pack": pack, "username": username}), encoding="utf-8")
-        except OSError:
-            pass  # read-only folder: the choice just lasts for this session
+    def save_settings(self, changed):
+        """Merge the changed choices into the settings file."""
+        with self._lock:
+            try:
+                SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+                SETTINGS.write_text(json.dumps({**load_settings(), **changed}), encoding="utf-8")
+            except OSError:
+                pass  # can't write: the choice just lasts for this session
 
     def open_packs(self):
         folder = app_folder() / "packs"
@@ -869,6 +883,7 @@ def check_page(api):
     js("$('pgn').value = '1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0'; $('reviewButton').click()")
     wait("!!state.review")
     assert js("document.querySelector('#board .piece').getBBox().width <= 45")
+    assert js("!$('overlay').checked && $('dark').checked && $('sound').checked")
     assert js("$('report').textContent.includes('Blunder') && $('moves').children.length > 0")
     js("$('mistake').click()")
     wait("state.badge === 'Blunder' && !!document.querySelector('#board .badge')")
@@ -890,12 +905,28 @@ def check_page(api):
     js("$('games').firstElementChild.click()")
     wait("!!state.review && state.review.moves.length === 4")
     assert js("flipped && $('elo').value === '1234' && $('reviewTab').classList.contains('active')")
+    js("$('username').value = 'me_1'; $('username').oninput()")
+    wait_for = time.time() + 10
+    while load_settings().get("username") != "me_1" or load_settings().get("elo") != "1234":
+        assert time.time() < wait_for, load_settings()
+        time.sleep(0.1)
     js("$('dark').click()")
     wait("document.body.classList.contains('light')")
     assert js("errors.join('; ')") == "", js("errors.join('; ')")
 
 
 def check(engine):
+    with tempfile.TemporaryDirectory() as folder:  # never touch the real settings
+        global SETTINGS
+        real, SETTINGS = SETTINGS, Path(folder, "sub", "settings.json")
+        try:
+            run_checks(engine)
+        finally:
+            SETTINGS = real
+    print("all checks passed")
+
+
+def run_checks(engine):
     assert GRADES[0] == "F-" and GRADES[-1] == "S+"
     assert grade(100, 100) == grade(100, 3000) == "S+" and grade(0, 800) == "F-"
     assert grade(expected_accuracy(1200), 1200) == "C"
@@ -969,6 +1000,12 @@ def check(engine):
             raise AssertionError(f"accepted username {bad!r}")
         except ValueError:
             pass
+
+    keeper = Api(engine)
+    keeper.save_settings({"username": "me_1"})
+    keeper.save_settings({"elo": "950"})
+    assert load_settings() == {"username": "me_1", "elo": "950"}
+    SETTINGS.unlink()
 
     api = Api(engine)
     api.load_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
@@ -1053,7 +1090,6 @@ def check(engine):
     webview.start(drive)
     if failure:
         raise failure[0]
-    print("all checks passed")
 
 
 def main():
