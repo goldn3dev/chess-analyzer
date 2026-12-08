@@ -14,4 +14,4 @@ Remove-Item ChessAnalyzer.zip -ErrorAction SilentlyContinue
 Compress-Archive -Path "Chess Analyzer\ChessAnalyzer.exe", "Chess Analyzer\engine" -DestinationPath ChessAnalyzer.zip
 gh release create "v$version" "Chess Analyzer\ChessAnalyzer.exe" ChessAnalyzer.zip `
     --title "Chess Analyzer $version" `
-    --notes "New here? Download ChessAnalyzer.zip, unzip it and run ChessAnalyzer.exe."
+    --notes "New here? Download ChessAnalyzer.zip, unzip it and run ChessAnalyzer.exe. The separate ChessAnalyzer.exe download is used by the auto-updater; you don't need it."
