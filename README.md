@@ -40,5 +40,8 @@ python chess_analyzer.pyw
 
 ## License
 
+Opening names come from [lichess-org/chess-openings](https://github.com/lichess-org/chess-openings)
+(`openings.tsv`, CC0).
+
 GPL-3.0 (see `LICENSE`). Uses [python-chess](https://github.com/niklasf/python-chess) (GPL-3.0)
 and bundles [Stockfish](https://github.com/official-stockfish/Stockfish) (GPL-3.0) in releases.

@@ -24,7 +24,7 @@ import chess.pgn
 import chess.svg
 import webview
 
-VERSION = "1.0.3"  # raise this, then run release.ps1 to publish an update
+VERSION = "1.0.4"  # raise this, then run release.ps1 to publish an update
 REPO = "goldn3dev/chess-analyzer"
 LATEST_RELEASE = f"https://api.github.com/repos/{REPO}/releases/latest"
 # chess.com's official read-only API; it needs no password.
@@ -314,6 +314,139 @@ VERDICTS = {"Brilliant": "is brilliant", "Great": "is a great move", "Best": "is
             "Mistake": "is a mistake", "Miss": "is a miss", "Blunder": "is a blunder"}
 
 
+def resource(name):
+    """A file shipped with the program (unpacked to a temporary folder inside the exe)."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / name
+
+
+@functools.lru_cache(maxsize=None)
+def openings():
+    """Position -> opening name, from Lichess's public-domain list."""
+    book = {}
+    for line in resource("openings.tsv").read_text(encoding="utf-8").splitlines():
+        _, name, moves = line.split("\t")
+        board = chess.Board()
+        for token in moves.split():
+            if not token.endswith("."):
+                board.push_san(token)
+        book[board.epd()] = name
+    return book
+
+
+def opening_of(board):
+    return openings().get(board.epd())
+
+
+def safe_on(board, square):
+    """True if the side to move has no good way to take the piece that just arrived here."""
+    takers = [VALUES[board.piece_type_at(m.from_square)] for m in board.legal_moves
+              if m.to_square == square]
+    piece = board.piece_at(square)
+    return not takers or (bool(board.attackers(piece.color, square))
+                          and min(takers) > VALUES[piece.piece_type])
+
+
+def line_tactic(after, move):
+    """'pins ...' or 'skewers ...' made by the bishop, rook or queen that just moved."""
+    piece = after.piece_at(move.to_square)
+    straight, diagonal = [(1, 0), (-1, 0), (0, 1), (0, -1)], [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+    directions = {chess.ROOK: straight, chess.BISHOP: diagonal,
+                  chess.QUEEN: straight + diagonal}.get(piece.piece_type, [])
+    for df, dr in directions:
+        file, rank = chess.square_file(move.to_square), chess.square_rank(move.to_square)
+        met = []
+        while len(met) < 2:
+            file, rank = file + df, rank + dr
+            if not (0 <= file < 8 and 0 <= rank < 8):
+                break
+            if after.piece_at(chess.square(file, rank)):
+                met.append(chess.square(file, rank))
+        if len(met) < 2 or any(after.color_at(s) == piece.color for s in met):
+            continue
+        if chess.BB_SQUARES[move.from_square] & chess.ray(move.to_square, met[0]):
+            continue  # it only slid along a line it was already on
+        front, back = (after.piece_type_at(s) for s in met)
+        names = chess.piece_name(front), chess.piece_name(back)
+        if front == chess.PAWN or back == chess.PAWN:
+            continue
+        if back == chess.KING or (VALUES[back] > VALUES[front] and VALUES[back] > VALUES[piece.piece_type]):
+            return f"pins the {names[0]} to the {names[1]}"
+        # a skewer only counts if the piece behind is worth taking
+        if (VALUES[front] > VALUES[back] and VALUES[front] > VALUES[piece.piece_type]
+                and (VALUES[back] > VALUES[piece.piece_type]
+                     or not after.attackers(not piece.color, met[1]))):
+            return f"skewers the {names[0]} and the {names[1]} behind it"
+    return None
+
+
+def tactics(board, move):
+    """Named tactics this move creates: forks, pins, skewers and discoveries."""
+    after = board.copy(stack=False)
+    after.push(move)
+    mover = board.turn
+    piece = after.piece_type_at(move.to_square)
+    found = []
+    checkers = after.checkers()
+    if len(checkers) > 1:
+        found.append("gives double check")
+    elif checkers and move.to_square not in checkers and not board.is_castling(move):
+        found.append("gives a discovered check")
+
+    def worth_attacking(square, attacker):
+        kind = after.piece_type_at(square)
+        return kind != chess.PAWN and (kind == chess.KING or VALUES[kind] > VALUES[attacker]
+                                       or not after.attackers(not mover, square))
+
+    if safe_on(after, move.to_square):
+        targets = [s for s in after.attacks(move.to_square)
+                   if after.color_at(s) == (not mover) and worth_attacking(s, piece)]
+        if len(targets) > 1:
+            targets.sort(key=lambda s: -VALUES[after.piece_type_at(s)])
+            first, second = (chess.piece_name(after.piece_type_at(s)) for s in targets[:2])
+            royal = " (a royal fork)" if (first, second) == ("king", "queen") else ""
+            found.append(f"forks the {first} and the {second}{royal}")
+        else:
+            line = line_tactic(after, move)
+            if line:
+                found.append(line)
+    for slider in after.pieces(chess.BISHOP, mover) | after.pieces(chess.ROOK, mover) | after.pieces(chess.QUEEN, mover):
+        if slider == move.to_square or board.is_castling(move):
+            continue
+        for target in after.attacks(slider) - board.attacks(slider):
+            if (after.color_at(target) == (not mover) and after.piece_type_at(target) != chess.KING
+                    and chess.between(slider, target) & chess.BB_SQUARES[move.from_square]
+                    and worth_attacking(target, after.piece_type_at(slider))):
+                found.append("uncovers a discovered attack on the "
+                             + chess.piece_name(after.piece_type_at(target)))
+                return found
+    return found
+
+
+def mate_name(board, move):
+    """The classic name of a checkmating move, or None."""
+    after = board.copy(stack=False)
+    after.push(move)
+    if not after.is_checkmate():
+        return None
+    loser, king = after.turn, after.king(after.turn)
+    piece = after.piece_type_at(move.to_square)
+    around = chess.SquareSet(chess.BB_KING_ATTACKS[king])
+    if piece == chess.KNIGHT and all(after.color_at(s) == loser for s in around):
+        return "a smothered mate"
+    if piece == chess.QUEEN and board.fullmove_number <= 2:
+        return "the Fool's Mate"
+    if (piece == chess.QUEEN and board.fullmove_number <= 4
+            and move.to_square == (chess.F7 if loser == chess.BLACK else chess.F2)):
+        return "the Scholar's Mate"
+    home = 7 if loser == chess.BLACK else 0
+    ahead = [s for s in around if chess.square_rank(s) != home]
+    if (piece in (chess.ROOK, chess.QUEEN) and chess.square_rank(king) == home
+            and chess.square_rank(move.to_square) == home
+            and all(after.color_at(s) == loser for s in ahead)):
+        return "a back-rank mate"
+    return None
+
+
 def hanging(board, square):
     """Can the side to move win material by taking what stands on this square?"""
     piece = board.piece_at(square)
@@ -325,22 +458,26 @@ def hanging(board, square):
 
 
 def actions(board, move):
-    """What a move does, as up to two phrases such as 'wins the knight'."""
+    """What a move does, as up to two phrases such as 'wins the knight'. Named tactics first."""
     piece = board.piece_type_at(move.from_square)
     after = board.copy(stack=False)
     after.push(move)
     found = []
     if board.is_castling(move):
-        found.append("castles the king to safety")
+        found.append("castles kingside" if board.is_kingside_castling(move) else "castles queenside")
     if move.promotion:
         found.append("promotes to a " + chess.piece_name(move.promotion))
-    if board.is_capture(move):
-        taken = board.piece_type_at(move.to_square) or chess.PAWN  # empty means en passant
+    if board.is_en_passant(move):
+        found.append("captures en passant")
+    elif board.is_capture(move):
+        taken = board.piece_type_at(move.to_square)
         free = not any(m.to_square == move.to_square for m in after.legal_moves)
         found.append(("wins the " if free else "captures the ") + chess.piece_name(taken))
-    if after.is_check():
+    named = tactics(board, move)
+    found += named
+    if after.is_check() and not any("check" in t or "king" in t for t in named):
         found.append("gives check")
-    for square in after.attacks(move.to_square):
+    for square in () if named else after.attacks(move.to_square):
         target = after.piece_at(square)
         if (target and target.color != board.turn and target.piece_type != chess.KING
                 and (VALUES[target.piece_type] > VALUES[piece]
@@ -348,7 +485,10 @@ def actions(board, move):
             found.append("attacks the " + chess.piece_name(target.piece_type))
             break
     home = 0 if board.turn == chess.WHITE else 7
-    if piece in (chess.KNIGHT, chess.BISHOP) and chess.square_rank(move.from_square) == home:
+    flank = (chess.B2, chess.G2) if board.turn == chess.WHITE else (chess.B7, chess.G7)
+    if piece == chess.BISHOP and move.to_square in flank:
+        found.append("fianchettoes the bishop")
+    elif piece in (chess.KNIGHT, chess.BISHOP) and chess.square_rank(move.from_square) == home:
         found.append("develops the " + chess.piece_name(piece))
     if piece == chess.PAWN and move.to_square in (chess.D4, chess.E4, chess.D5, chess.E5):
         found.append("fights for the centre")
@@ -376,7 +516,8 @@ def narrate(board, move):
     after = board.copy(stack=False)
     after.push(move)
     if after.is_checkmate():
-        return f"{mover} delivers checkmate."
+        named = mate_name(board, move)
+        return f"{mover} delivers checkmate" + (f": {named}." if named else ".")
     earlier = board.copy()
     previous = earlier.pop() if earlier.move_stack else None
     if (previous and previous.to_square == move.to_square and earlier.is_capture(previous)
@@ -418,6 +559,10 @@ def explain(engine, board, best):
     san, why = board.san(best), actions(board, best)
     intro = [f"{mover} plays {san}, which {why}." if why else
              f"{san} is a quiet move: no capture or check, it improves {mover}'s position."]
+    arrived = board.copy(stack=False)
+    arrived.push(best)
+    if opening_of(arrived):
+        intro.insert(0, f"Opening: {opening_of(arrived)}.")
     walk, steps, ahead = board.copy(), [], list(info["pv"])
     for i in range(12):
         if not ahead:  # Stockfish often reports only a move or two, so ask again from here
@@ -430,7 +575,10 @@ def explain(engine, board, best):
             break
         number = f"{walk.fullmove_number}{'.' if walk.turn else '...'}"
         steps.append({"move": f"{number} {walk.san(move)}", "text": narrate(walk, move)})
+        named = opening_of(walk)
         walk.push(move)
+        if opening_of(walk) and opening_of(walk) != named:
+            steps[-1]["text"] += f" ({opening_of(walk)})"
         if i == 0:
             threat = threat_of(engine, walk)
             if threat:
@@ -454,11 +602,15 @@ def comment(board, move, flag, before, after):
     left = board.copy(stack=False)
     left.push(move)
     if left.is_checkmate():
-        return f"Checkmate! {mover} wins the game."
+        named = mate_name(board, move)
+        return f"Checkmate! {mover} wins the game." + (f" This is {named}." if named else "")
     if left.is_stalemate():
         return "Stalemate, so the game is a draw."
     best = before.best if before.best != move else None
     said = []
+    name = opening_of(left)
+    if name and name != opening_of(board):
+        said.append(f"Opening: {name}.")
     if flag in ("Inaccuracy", *BAD):
         if f"{other} mates" in after.text:
             said.append(f"This lets {other} force checkmate.")
@@ -467,7 +619,9 @@ def comment(board, move, flag, before, after):
             square = chess.square_name(after.best.to_square)
             said.append(f"Now {other} can win the {name} on {square} with {left.san(after.best)}.")
         elif after.best:
-            said.append(f"{other}'s strongest reply is {left.san(after.best)}.")
+            why = actions(left, after.best)
+            said.append(f"{other}'s strongest reply is {left.san(after.best)}"
+                        + (f", which {why}." if why else "."))
         if f"{mover} mates" in before.text and f"{mover} mates" not in after.text:
             said.append(f"{mover} had a forced checkmate here.")
         if best:
@@ -672,7 +826,7 @@ class Api:
             move = chess.Move(start, end, promotion)
             if self._board.is_valid() and move in self._board.legal_moves:
                 self._board.push(move)
-                return self._change()
+                return self._change(detail=opening_of(self._board) or "")
 
     @locked
     def edit(self, square, symbol):
@@ -743,7 +897,7 @@ class Api:
         side = "White" if self._board.turn else "Black"
         headline = f"{self._board.fullmove_number}. {side} played {self._board.san(played.move)}"
         self._board.push(played.move)
-        self._change(headline)
+        self._change(headline, opening_of(self._board) or "")
         score = played.info.get("score")
         self._bar = score and [chance_of(score), short(score)]
 
@@ -783,7 +937,9 @@ class Api:
         self._arrow = self._badge = self._explain = None
         self._best_shown = False
         if not self._index:
-            self._headline, self._detail = "Review ready", "Press ▶ or the Right arrow key."
+            named = [n for n in map(opening_of, self._positions) if n]
+            opening = f"Opening: {named[-1]}. " if named else ""
+            self._headline, self._detail = "Review ready", opening + "Press ▶ or the Right arrow key."
             return
         before, move = self._positions[self._index - 1], self._moves[self._index - 1]
         previous = self._results[self._index - 1]
@@ -859,7 +1015,7 @@ class Api:
 
 def open_window(engine, **options):
     api = Api(engine)
-    page = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "ui.html"
+    page = resource("ui.html")
     api._window = webview.create_window(
         "Chess Analyzer", html=page.read_text(encoding="utf-8"), js_api=api,
         width=1060, height=760, min_size=(860, 600), background_color="#302e2b", **options)
@@ -1062,7 +1218,8 @@ def run_checks(engine):
     assert state["capture"] and state["mate"]
     last = api.show_best()
     assert "already" in last["headline"] and "checkmate" in last["explain"]["outcome"][0], last
-    assert state["index"] == 7 and state["detail"] == "Checkmate! White wins the game."
+    assert state["index"] == 7
+    assert state["detail"] == "Checkmate! White wins the game. This is the Scholar's Mate.", state["detail"]
     for i in range(8):
         assert api.show(i)["detail"]
     knight = chess.Board("4k3/8/3p4/8/8/5N2/8/4K3 w - - 0 1")
@@ -1081,6 +1238,39 @@ def run_checks(engine):
     assert "takes back" not in narrate(trade, trade.parse_san("exd5"))
     trade.push_san("exd5")
     assert "takes back" in narrate(trade, trade.parse_san("Qxd5"))
+    def after_moves(*sans):
+        board = chess.Board()
+        for san in sans:
+            board.push_san(san)
+        return board
+
+    assert opening_of(after_moves("e4", "e5", "Nf3", "Nc6", "Bc4")) == "Italian Game"
+    assert opening_of(after_moves("e4", "c5")) == "Sicilian Defense"
+    assert opening_of(chess.Board()) is None
+
+    def does(fen, san):
+        board = chess.Board(fen)
+        return actions(board, board.parse_san(san)), mate_name(board, board.parse_san(san))
+
+    for fen, san, words in (
+            ("r3k3/8/8/1N6/8/8/8/4K3 w - - 0 1", "Nc7+", "forks the king and the rook"),
+            ("4k3/8/2n5/8/8/8/8/4KB2 w - - 0 1", "Bb5", "pins the knight to the king"),
+            ("4q3/8/8/4k3/8/8/8/R5K1 w - - 0 1", "Re1+", "skewers the king and the queen"),
+            ("4k3/8/8/8/8/8/4B3/4RK2 w - - 0 1", "Bd3+", "discovered check"),
+            ("4k3/8/8/8/8/8/4B3/4RK2 w - - 0 1", "Bb5+", "double check"),
+            ("3q2k1/8/8/8/3N4/8/8/3R2K1 w - - 0 1", "Nb3", "discovered attack on the queen"),
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "exd6", "en passant"),
+            ("4k3/8/8/8/8/6P1/8/4KB2 w - - 0 1", "Bg2", "fianchettoes")):
+        assert words in does(fen, san)[0], (san, does(fen, san))
+    # a defended knight behind the queen is no prize for a rook
+    assert "skewers" not in does("6k1/3p4/4n3/8/4q3/8/8/R5K1 w - - 0 1", "Re1")[0]
+    # a knight that can simply be taken forks nothing
+    assert "fork" not in does("r3k3/3q4/8/1N6/8/8/8/4K3 w - - 0 1", "Nc7+")[0]
+    assert does("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", "Ra8#")[1] == "a back-rank mate"
+    assert does("6rk/6pp/8/6N1/8/8/8/6K1 w - - 0 1", "Nf7#")[1] == "a smothered mate"
+    fool = after_moves("f3", "e5", "g4")
+    assert mate_name(fool, fool.parse_san("Qh4#")) == "the Fool's Mate"
+
     queen_out = chess.Board()
     for san in ("e4", "e5", "Bc4", "Nc6", "Qh5"):
         queen_out.push_san(san)

@@ -30,7 +30,7 @@ $writer.Write($png.ToArray())
 [IO.File]::WriteAllBytes("$work\icon.ico", $ico.ToArray())
 
 python -m PyInstaller --noconfirm --onefile --windowed --log-level WARN --name ChessAnalyzer `
-    --icon "$work\icon.ico" --add-data "$PSScriptRoot\ui.html;." `
+    --icon "$work\icon.ico" --add-data "$PSScriptRoot\ui.html;." --add-data "$PSScriptRoot\openings.tsv;." `
     --distpath "$PSScriptRoot\Chess Analyzer" --workpath $work --specpath $work chess_analyzer.pyw
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Copy-Item engine "Chess Analyzer" -Recurse -Force
